@@ -1,0 +1,24 @@
+# CMake / IDE build output
+/build*/
+/out/
+/.vs/
+/.qtcreator/
+/vcpkg_installed/
+CMakeUserPresets.json
+*.user
+*.autosave
+
+# Generated runtime and analysis output
+*.log
+*.ilk
+*.pdb
+marker_displacements*.csv
+
+# OS / editor metadata
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# The original build uses the 64-bit Galaxy import library only.
+/modules/camera/lib/x86/
