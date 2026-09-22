@@ -3,6 +3,7 @@
 #include "onlineworkflow.h"
 #include "roiimageview.h"
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
@@ -15,12 +16,12 @@
 #include <QLineEdit>
 #include <QList>
 #include <QPixmap>
-#include <QProgressBar>
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QSizePolicy>
+#include <QSlider>
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QStringList>
@@ -32,6 +33,13 @@
 #include <algorithm>
 
 namespace {
+
+constexpr int kZoomMinimum = 3835;
+constexpr int kZoomMaximum = 7235;
+constexpr int kFocusMinimum = 3007;
+constexpr int kFocusMaximum = 9207;
+constexpr int kIrisMinimum = 0;
+constexpr int kIrisMaximum = 656;
 
 void refillPortCombo(QComboBox *combo, const QStringList &portNames, const QString &preferredPort)
 {
@@ -163,14 +171,6 @@ bool containsValue(const QStringList &values, const QString &wanted)
     return false;
 }
 
-void setSpinRangeKeepingValue(QSpinBox *spin, int minimum, int maximum)
-{
-    const int oldValue = spin->value();
-    const QSignalBlocker blocker(spin);
-    spin->setRange(minimum, maximum);
-    spin->setValue(std::max(minimum, std::min(maximum, oldValue)));
-}
-
 } // namespace
 
 OnlinePage::OnlinePage(QWidget *parent)
@@ -203,6 +203,11 @@ OnlinePage::OnlinePage(QWidget *parent)
     modeLabel_->setStyleSheet(QStringLiteral("color: #52606d;"));
     titleLayout->addWidget(modeLabel_);
 
+    twoAOptimizationButton_ = new QPushButton(QStringLiteral("2A优化"), content);
+    twoAOptimizationButton_->setMinimumSize(110, 42);
+    twoAOptimizationButton_->setAccessibleName(QStringLiteral("在线测量2A优化"));
+    titleLayout->addWidget(twoAOptimizationButton_);
+
     modeSwitchButton_ = new QPushButton(QStringLiteral("切换到：同步器和云台"), content);
     modeSwitchButton_->setMinimumSize(230, 42);
     modeSwitchButton_->setAccessibleName(QStringLiteral("切换在线测量上半区控制面板"));
@@ -216,19 +221,21 @@ OnlinePage::OnlinePage(QWidget *parent)
     rootLayout->addWidget(controlStack_);
 
     // 双路图像显示不属于切换栈，切换硬件控制页时不会被隐藏或重新创建。
-    auto *previewBox = new QGroupBox(QStringLiteral("双路采集画面"), content);
+    auto *previewBox = new QGroupBox(QStringLiteral("设备采集画面"), content);
     auto *previewLayout = new QGridLayout(previewBox);
     previewLayout->setContentsMargins(16, 20, 16, 16);
     previewLayout->setSpacing(16);
 
-    previewLayout->addWidget(new QLabel(QStringLiteral("左相机（可拖框选择 ROI）"), previewBox), 0, 0);
-    previewLayout->addWidget(new QLabel(QStringLiteral("右相机（可拖框选择 ROI）"), previewBox), 0, 1);
+    previewLayout->addWidget(new QLabel(QStringLiteral("左相机"), previewBox), 0, 0);
+    previewLayout->addWidget(new QLabel(QStringLiteral("右相机"), previewBox), 0, 1);
     leftPreviewView_ = new RoiImageView(previewBox);
     rightPreviewView_ = new RoiImageView(previewBox);
     leftPreviewView_->setPlaceholderText(QStringLiteral("左相机预览"));
     rightPreviewView_->setPlaceholderText(QStringLiteral("右相机预览"));
-    leftPreviewView_->setAccessibleName(QStringLiteral("左相机预览与 ROI 选择区"));
-    rightPreviewView_->setAccessibleName(QStringLiteral("右相机预览与 ROI 选择区"));
+    leftPreviewView_->setAccessibleName(QStringLiteral("左相机预览区"));
+    rightPreviewView_->setAccessibleName(QStringLiteral("右相机预览区"));
+    leftPreviewView_->setSelectionEnabled(false);
+    rightPreviewView_->setSelectionEnabled(false);
     const QList<RoiImageView *> previewViews = {leftPreviewView_, rightPreviewView_};
     for (int i = 0; i < previewViews.size(); ++i) {
         RoiImageView *view = previewViews.at(i);
@@ -241,7 +248,7 @@ OnlinePage::OnlinePage(QWidget *parent)
     rootLayout->addWidget(previewBox, 1);
 
     statusLabel_ = new QLabel(
-        QStringLiteral("状态：请扫描并打开左右相机与镜头，然后设置参数和存图目录。"), content);
+        QStringLiteral("状态：请扫描设备；打开任意一侧相机即可独立调试。"), content);
     statusLabel_->setWordWrap(true);
     statusLabel_->setStyleSheet(QStringLiteral("color: #52606d; line-height: 1.5;"));
     rootLayout->addWidget(statusLabel_);
@@ -255,6 +262,9 @@ OnlinePage::OnlinePage(QWidget *parent)
 
     connect(modeSwitchButton_, &QPushButton::clicked,
             this, &OnlinePage::switchControlPanel);
+    connect(twoAOptimizationButton_, &QPushButton::clicked, this, [this]() {
+        showPendingMessage(QStringLiteral("2A优化入口已保留在在线测量页面。"));
+    });
 
     connect(workflow_, &OnlineWorkflow::gimbalConnectionChanged,
             this, &OnlinePage::updateGimbalConnectionUi);
@@ -269,7 +279,6 @@ OnlinePage::OnlinePage(QWidget *parent)
             this, &OnlinePage::updateSynchronizerConnectionUi);
     connect(workflow_, &OnlineWorkflow::cameraDeviceStateChanged, this,
             [this](OnlineWorkflow::CameraSide side, bool open) {
-        invalidateAutoFocusResult();
         if (!open) {
             if (side == OnlineWorkflow::CameraSide::Left) {
                 leftLastFrame_ = QImage();
@@ -296,17 +305,13 @@ OnlinePage::OnlinePage(QWidget *parent)
     });
     connect(workflow_, &OnlineWorkflow::lensDeviceStateChanged, this,
             [this](OnlineWorkflow::CameraSide, bool) {
-        invalidateAutoFocusResult();
         refreshLensParameterUi();
         updateCameraConnectionUi();
     });
     connect(workflow_, &OnlineWorkflow::lensParametersChanged, this,
             [this](OnlineWorkflow::CameraSide, const OnlineLensParameterSnapshot &) {
         // 镜头移动后重新检查能力快照；参数框仍表示“下一次要应用的目标值”。
-        // 自动对焦工作线程正在独占镜头时，主线程不同时读控制器状态。
-        if (!workflow_->isAutoFocusActive()) {
-            refreshLensParameterUi();
-        }
+        refreshLensParameterUi();
         updateCameraConnectionUi();
     });
     connect(workflow_, &OnlineWorkflow::captureActiveChanged,
@@ -316,97 +321,10 @@ OnlinePage::OnlinePage(QWidget *parent)
     connect(workflow_, &OnlineWorkflow::serialLog,
             this, &OnlinePage::appendSerialLog);
 
-    connect(leftPreviewView_, &RoiImageView::roiSelected,
-            this, [this](const QRect &roi) { handleAutoFocusRoiChanged(true, roi); });
-    connect(rightPreviewView_, &RoiImageView::roiSelected,
-            this, [this](const QRect &roi) { handleAutoFocusRoiChanged(false, roi); });
-    connect(workflow_, &OnlineWorkflow::autoFocusActiveChanged, this, [this](bool active) {
-        autoFocusProgressBar_->setVisible(active);
-        if (active) {
-            autoFocusStatusLabel_->setText(QStringLiteral("自动对焦正在准备软触发采集……"));
-        }
-        updateCameraConnectionUi();
-    });
-    connect(workflow_, &OnlineWorkflow::autoFocusReferenceCaptured, this,
-            [this](const QImage &leftImage, const QImage &rightImage) {
-        leftLastFrame_ = leftImage;
-        rightLastFrame_ = rightImage;
-        // 新的参考帧与旧 ROI 不再是同一次选择，明确清空避免误用。
-        leftPreviewView_->setImage(QPixmap::fromImage(leftImage));
-        rightPreviewView_->setImage(QPixmap::fromImage(rightImage));
-        invalidateAutoFocusResult();
-        autoFocusStatusLabel_->setText(QStringLiteral(
-            "ROI 参考帧已更新：可在左右图上拖框，也可不选 ROI 直接使用整图。"));
-        updateAutoFocusUi();
-    });
-    connect(workflow_, &OnlineWorkflow::autoFocusProgress, this,
-            [this](OnlineWorkflow::CameraSide side,
-                   const QString &stage,
-                   quint16 candidate,
-                   double score) {
-        const QString sideName = side == OnlineWorkflow::CameraSide::Left
-            ? QStringLiteral("左侧") : QStringLiteral("右侧");
-        autoFocusStatusLabel_->setText(
-            QStringLiteral("%1：%2，候选地址 %3，评价值 %4")
-                .arg(sideName, stage)
-                .arg(candidate)
-                .arg(score, 0, 'g', 8));
-    });
-    connect(workflow_, &OnlineWorkflow::autoFocusCompleted, this,
-            [this](const OnlineAutoFocusResult &result) {
-        auto sideText = [](const QString &name, const OnlineAutoFocusSideResult &side) {
-            const QString matchText = side.roiMatchedFromOtherSide
-                ? QStringLiteral("，模板峰值=%1，峰差=%2")
-                      .arg(side.roiMatchScore, 0, 'f', 3)
-                      .arg(side.roiMatchPeakMargin, 0, 'f', 3)
-                : QString();
-            const QString roiText = side.evaluationRoi.isValid()
-                ? QStringLiteral("ROI=(%1,%2,%3×%4)%5%6")
-                      .arg(side.evaluationRoi.x())
-                      .arg(side.evaluationRoi.y())
-                      .arg(side.evaluationRoi.width())
-                      .arg(side.evaluationRoi.height())
-                      .arg(side.roiMatchedFromOtherSide ? QStringLiteral("，模板匹配")
-                                                        : QStringLiteral("，直接选区"))
-                      .arg(matchText)
-                : QStringLiteral("整图评价");
-            return QStringLiteral(
-                       "%1：Zoom=%2，Focus 范围=[%3,%4]，最佳 Focus=%5，"
-                       "最佳 Iris=%6，Brenner=%7，%8")
-                .arg(name)
-                .arg(side.zoom)
-                .arg(side.focusMinimum)
-                .arg(side.focusMaximum)
-                .arg(side.bestFocus)
-                .arg(side.bestIris)
-                .arg(side.finalScore, 0, 'g', 8)
-                .arg(roiText);
-        };
-
-        autoFocusResultReady_ = result.left.valid && result.right.valid;
-        autoFocusResultLabel_->setText(
-            sideText(QStringLiteral("左镜头"), result.left)
-            + QLatin1Char('\n')
-            + sideText(QStringLiteral("右镜头"), result.right));
-        autoFocusStatusLabel_->setText(QStringLiteral(
-            "左右自动对焦已完成；开始正式采集时将保留两侧独立的 Focus/Iris 位置。"));
-        refreshLensParameterUi();
-        updateCameraConnectionUi();
-    });
-    connect(workflow_, &OnlineWorkflow::autoFocusFailed, this, [this](const QString &message) {
-        autoFocusResultReady_ = false;
-        autoFocusStatusLabel_->setText(message);
-        autoFocusResultLabel_->setText(QStringLiteral("暂无有效自动对焦结果。"));
-        refreshCameraParameterUi();
-        refreshLensParameterUi();
-        updateCameraConnectionUi();
-    });
-
     refreshSerialPorts();
     refreshCameraParameterUi();
     refreshLensParameterUi();
     updateCameraConnectionUi();
-    updateAutoFocusUi();
     updateGimbalConnectionUi(false);
     updateSynchronizerConnectionUi(false);
 }
@@ -487,42 +405,145 @@ QWidget *OnlinePage::createCameraLensPanel(QWidget *parent)
     settingsLayout->setSpacing(20);
     pageLayout->addLayout(settingsLayout);
 
-    auto *parameterBox = new QGroupBox(QStringLiteral("采集参数"), page);
-    auto *parameterForm = new QFormLayout(parameterBox);
-    parameterForm->setContentsMargins(16, 20, 16, 16);
-    parameterForm->setHorizontalSpacing(14);
-    parameterForm->setVerticalSpacing(12);
+    auto *parameterBox = new QGroupBox(QStringLiteral("设备独立参数"), page);
+    auto *parameterLayout = new QVBoxLayout(parameterBox);
+    parameterLayout->setContentsMargins(16, 20, 16, 16);
+    parameterLayout->setSpacing(12);
 
-    exposureSpin_ = new QDoubleSpinBox(parameterBox);
-    exposureSpin_->setRange(1.0, 1000000.0);
-    exposureSpin_->setDecimals(3);
-    exposureSpin_->setValue(1000.0);
-    exposureSpin_->setSuffix(QStringLiteral(" μs"));
-    exposureSpin_->setMinimumHeight(36);
-
+    auto *triggerLayout = new QHBoxLayout;
+    triggerLayout->addWidget(new QLabel(QStringLiteral("触发模式"), parameterBox));
     triggerModeCombo_ = new QComboBox(parameterBox);
     triggerModeCombo_->addItem(QStringLiteral("软触发（按钮发送指令）"),
                                static_cast<int>(OnlineWorkflow::TriggerMode::Software));
     triggerModeCombo_->addItem(QStringLiteral("外触发（等待硬件脉冲）"),
                                static_cast<int>(OnlineWorkflow::TriggerMode::External));
     triggerModeCombo_->setMinimumHeight(36);
+    triggerLayout->addWidget(triggerModeCombo_, 1);
+    parameterLayout->addLayout(triggerLayout);
 
-    zoomSpin_ = new QSpinBox(parameterBox);
-    focusSpin_ = new QSpinBox(parameterBox);
-    irisSpin_ = new QSpinBox(parameterBox);
-    for (QSpinBox *spin : {zoomSpin_, focusSpin_, irisSpin_}) {
-        spin->setRange(0, 65535);
-        spin->setMinimumHeight(36);
-    }
-    zoomSpin_->setValue(5000);
-    focusSpin_->setValue(5000);
-    irisSpin_->setValue(300);
+    auto *sideParametersLayout = new QHBoxLayout;
+    sideParametersLayout->setSpacing(14);
+    parameterLayout->addLayout(sideParametersLayout);
 
-    parameterForm->addRow(QStringLiteral("曝光时间"), exposureSpin_);
-    parameterForm->addRow(QStringLiteral("触发模式"), triggerModeCombo_);
-    parameterForm->addRow(QStringLiteral("Zoom"), zoomSpin_);
-    parameterForm->addRow(QStringLiteral("Focus"), focusSpin_);
-    parameterForm->addRow(QStringLiteral("Iris"), irisSpin_);
+    auto makeSideParameters = [this, parameterBox, sideParametersLayout](
+                                  const QString &title,
+                                  bool leftSide,
+                                  QDoubleSpinBox *&exposureSpin,
+                                  QSlider *&zoomSlider,
+                                  QSlider *&focusSlider,
+                                  QSlider *&irisSlider,
+                                  QCheckBox *&zoomInitializeCheck,
+                                  QCheckBox *&focusInitializeCheck,
+                                  QCheckBox *&irisInitializeCheck,
+                                  QPushButton *&initializeButton,
+                                  QLabel *&initializationLabel) {
+        auto *sideBox = new QGroupBox(title, parameterBox);
+        auto *form = new QFormLayout(sideBox);
+        form->setContentsMargins(12, 18, 12, 12);
+        form->setHorizontalSpacing(10);
+        form->setVerticalSpacing(9);
+
+        exposureSpin = new QDoubleSpinBox(sideBox);
+        exposureSpin->setRange(1.0, 1000000.0);
+        exposureSpin->setDecimals(3);
+        exposureSpin->setValue(1000.0);
+        exposureSpin->setSuffix(QStringLiteral(" μs"));
+        exposureSpin->setMinimumHeight(34);
+        form->addRow(QStringLiteral("曝光时间"), exposureSpin);
+
+        auto addLensSlider = [this, form, sideBox, leftSide](
+                                 const QString &name,
+                                 int minimum,
+                                 int maximum,
+                                 int initialValue,
+                                 int axis,
+                                 QSlider *&slider) {
+            auto *row = new QWidget(sideBox);
+            auto *rowLayout = new QHBoxLayout(row);
+            rowLayout->setContentsMargins(0, 0, 0, 0);
+            rowLayout->setSpacing(8);
+            slider = new QSlider(Qt::Horizontal, row);
+            slider->setRange(minimum, maximum);
+            slider->setValue(initialValue);
+            slider->setPageStep(std::max(1, (maximum - minimum) / 20));
+            slider->setAccessibleName(
+                QStringLiteral("%1镜头%2地址").arg(leftSide ? QStringLiteral("左")
+                                                            : QStringLiteral("右"),
+                                                   name));
+            auto *valueLabel = new QLabel(QString::number(initialValue), row);
+            valueLabel->setMinimumWidth(50);
+            valueLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            rowLayout->addWidget(slider, 1);
+            rowLayout->addWidget(valueLabel);
+            form->addRow(QStringLiteral("%1（%2–%3）")
+                             .arg(name)
+                             .arg(minimum)
+                             .arg(maximum),
+                         row);
+
+            connect(slider, &QSlider::valueChanged, this,
+                    [this, valueLabel, slider, leftSide, axis](int value) {
+                valueLabel->setText(QString::number(value));
+                if (!slider->isSliderDown()
+                    && !slider->property("refreshing").toBool()) {
+                    applyLensParameter(leftSide, axis);
+                }
+            });
+            connect(slider, &QSlider::sliderReleased, this,
+                    [this, leftSide, axis]() { applyLensParameter(leftSide, axis); });
+        };
+
+        addLensSlider(QStringLiteral("Zoom"), kZoomMinimum, kZoomMaximum,
+                      5000, 0, zoomSlider);
+        addLensSlider(QStringLiteral("Focus"), kFocusMinimum, kFocusMaximum,
+                      5000, 1, focusSlider);
+        addLensSlider(QStringLiteral("Iris"), kIrisMinimum, kIrisMaximum,
+                      300, 2, irisSlider);
+
+        auto *initializeRow = new QWidget(sideBox);
+        auto *initializeLayout = new QHBoxLayout(initializeRow);
+        initializeLayout->setContentsMargins(0, 0, 0, 0);
+        initializeLayout->setSpacing(8);
+        zoomInitializeCheck = new QCheckBox(QStringLiteral("Zoom"), initializeRow);
+        focusInitializeCheck = new QCheckBox(QStringLiteral("Focus"), initializeRow);
+        irisInitializeCheck = new QCheckBox(QStringLiteral("Iris"), initializeRow);
+        for (QCheckBox *check : {zoomInitializeCheck, focusInitializeCheck,
+                                 irisInitializeCheck}) {
+            check->setChecked(true);
+            connect(check, &QCheckBox::toggled, this,
+                    [this](bool) { updateCameraConnectionUi(); });
+        }
+        initializeButton = new QPushButton(QStringLiteral("初始化选中轴"), initializeRow);
+        initializeButton->setMinimumHeight(36);
+        initializeButton->setAccessibleName(
+            leftSide ? QStringLiteral("初始化左镜头选中轴")
+                     : QStringLiteral("初始化右镜头选中轴"));
+        connect(initializeButton, &QPushButton::clicked, this,
+                [this, leftSide]() { initializeLensAxes(leftSide); });
+        initializeLayout->addWidget(zoomInitializeCheck);
+        initializeLayout->addWidget(focusInitializeCheck);
+        initializeLayout->addWidget(irisInitializeCheck);
+        initializeLayout->addStretch();
+        initializeLayout->addWidget(initializeButton);
+        form->addRow(QStringLiteral("初始化选项"), initializeRow);
+
+        initializationLabel = new QLabel(QStringLiteral("初始化状态：镜头未连接"), sideBox);
+        initializationLabel->setWordWrap(true);
+        initializationLabel->setStyleSheet(QStringLiteral("color: #52606d;"));
+        form->addRow(QString(), initializationLabel);
+        sideParametersLayout->addWidget(sideBox, 1);
+    };
+
+    makeSideParameters(QStringLiteral("左设备"), true,
+                       leftExposureSpin_, leftZoomSlider_, leftFocusSlider_, leftIrisSlider_,
+                       leftZoomInitializeCheck_, leftFocusInitializeCheck_,
+                       leftIrisInitializeCheck_, initializeLeftLensButton_,
+                       leftLensInitializationLabel_);
+    makeSideParameters(QStringLiteral("右设备"), false,
+                       rightExposureSpin_, rightZoomSlider_, rightFocusSlider_, rightIrisSlider_,
+                       rightZoomInitializeCheck_, rightFocusInitializeCheck_,
+                       rightIrisInitializeCheck_, initializeRightLensButton_,
+                       rightLensInitializationLabel_);
 
     externalTriggerPanel_ = new QWidget(parameterBox);
     auto *externalGrid = new QGridLayout(externalTriggerPanel_);
@@ -555,7 +576,8 @@ QWidget *OnlinePage::createCameraLensPanel(QWidget *parent)
     externalGrid->addWidget(rightCaptureChannelCombo_, 3, 2);
     externalGrid->setColumnStretch(1, 1);
     externalGrid->setColumnStretch(2, 1);
-    parameterForm->addRow(QStringLiteral("外触发设置"), externalTriggerPanel_);
+    parameterLayout->addWidget(new QLabel(QStringLiteral("外触发设置"), parameterBox));
+    parameterLayout->addWidget(externalTriggerPanel_);
     settingsLayout->addWidget(parameterBox, 1);
 
     auto *storageBox = new QGroupBox(QStringLiteral("存图路径"), page);
@@ -599,8 +621,8 @@ QWidget *OnlinePage::createCameraLensPanel(QWidget *parent)
     flowLayout->setContentsMargins(16, 20, 16, 16);
     flowLayout->setSpacing(12);
 
-    startCaptureButton_ = new QPushButton(QStringLiteral("同时采集"), flowBox);
-    stopCaptureButton_ = new QPushButton(QStringLiteral("同时停采"), flowBox);
+    startCaptureButton_ = new QPushButton(QStringLiteral("开始采集"), flowBox);
+    stopCaptureButton_ = new QPushButton(QStringLiteral("停止采集"), flowBox);
     startCaptureButton_->setMinimumHeight(44);
     stopCaptureButton_->setMinimumHeight(44);
     startCaptureButton_->setEnabled(false);
@@ -609,62 +631,12 @@ QWidget *OnlinePage::createCameraLensPanel(QWidget *parent)
     flowLayout->addWidget(stopCaptureButton_);
     flowLayout->addStretch();
     flowHintLabel_ = new QLabel(
-        QStringLiteral("请先打开左右相机和镜头，并设置两条存图路径。"), flowBox);
+        QStringLiteral("打开任意一侧相机并设置该侧存图路径后即可调试。"), flowBox);
     flowHintLabel_->setWordWrap(true);
     flowHintLabel_->setStyleSheet(QStringLiteral("color: #52606d;"));
     flowLayout->addWidget(flowHintLabel_);
     settingsLayout->addWidget(flowBox);
 
-    auto *autoFocusBox = new QGroupBox(QStringLiteral("自动对焦与曝光"), page);
-    auto *autoFocusLayout = new QVBoxLayout(autoFocusBox);
-    autoFocusLayout->setContentsMargins(16, 20, 16, 16);
-    autoFocusLayout->setSpacing(10);
-
-    auto *autoFocusHint = new QLabel(
-        QStringLiteral(
-            "这里的“曝光”寻优调节镜头 Iris，相机曝光时间在搜索中保持上方设定值。"
-            "ROI 规则：两侧都不选则用整图；只选一侧则在另一侧做模板匹配；"
-            "两侧都选则各自直接使用。"),
-        autoFocusBox);
-    autoFocusHint->setWordWrap(true);
-    autoFocusHint->setStyleSheet(QStringLiteral("color: #52606d;"));
-    autoFocusLayout->addWidget(autoFocusHint);
-
-    auto *autoFocusButtons = new QHBoxLayout;
-    autoFocusButtons->setSpacing(10);
-    captureAutoFocusReferenceButton_ = new QPushButton(QStringLiteral("获取 ROI 参考帧"), autoFocusBox);
-    clearLeftRoiButton_ = new QPushButton(QStringLiteral("清除左 ROI"), autoFocusBox);
-    clearRightRoiButton_ = new QPushButton(QStringLiteral("清除右 ROI"), autoFocusBox);
-    startAutoFocusButton_ = new QPushButton(QStringLiteral("开始左右自动对焦"), autoFocusBox);
-    cancelAutoFocusButton_ = new QPushButton(QStringLiteral("取消"), autoFocusBox);
-    for (QPushButton *button : {captureAutoFocusReferenceButton_, clearLeftRoiButton_,
-                                clearRightRoiButton_, startAutoFocusButton_,
-                                cancelAutoFocusButton_}) {
-        button->setMinimumHeight(38);
-        autoFocusButtons->addWidget(button);
-    }
-    autoFocusButtons->addStretch();
-    autoFocusLayout->addLayout(autoFocusButtons);
-
-    autoFocusProgressBar_ = new QProgressBar(autoFocusBox);
-    autoFocusProgressBar_->setRange(0, 0);
-    autoFocusProgressBar_->setTextVisible(false);
-    autoFocusProgressBar_->setVisible(false);
-    autoFocusLayout->addWidget(autoFocusProgressBar_);
-
-    autoFocusStatusLabel_ = new QLabel(
-        QStringLiteral("可先获取参考帧再拖框，也可不选 ROI 直接开始。"), autoFocusBox);
-    autoFocusStatusLabel_->setWordWrap(true);
-    autoFocusStatusLabel_->setStyleSheet(QStringLiteral("color: #52606d;"));
-    autoFocusLayout->addWidget(autoFocusStatusLabel_);
-
-    autoFocusResultLabel_ = new QLabel(QStringLiteral("暂无有效自动对焦结果。"), autoFocusBox);
-    autoFocusResultLabel_->setWordWrap(true);
-    autoFocusResultLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    autoFocusResultLabel_->setStyleSheet(QStringLiteral(
-        "background: #f8fafc; border: 1px solid #d9e2ec; border-radius: 4px; padding: 8px;"));
-    autoFocusLayout->addWidget(autoFocusResultLabel_);
-    pageLayout->addWidget(autoFocusBox);
 
     connect(chooseLeftPathButton_, &QPushButton::clicked, this, [this]() {
         chooseSaveDirectory(leftSavePathEdit_, QStringLiteral("左相机"), true);
@@ -702,23 +674,6 @@ QWidget *OnlinePage::createCameraLensPanel(QWidget *parent)
             this, &OnlinePage::startCapture);
     connect(stopCaptureButton_, &QPushButton::clicked,
             this, &OnlinePage::stopCapture);
-    connect(captureAutoFocusReferenceButton_, &QPushButton::clicked,
-            this, &OnlinePage::captureAutoFocusReference);
-    connect(clearLeftRoiButton_, &QPushButton::clicked,
-            this, [this]() { clearAutoFocusRoi(true); });
-    connect(clearRightRoiButton_, &QPushButton::clicked,
-            this, [this]() { clearAutoFocusRoi(false); });
-    connect(startAutoFocusButton_, &QPushButton::clicked,
-            this, &OnlinePage::startAutoFocus);
-    connect(cancelAutoFocusButton_, &QPushButton::clicked,
-            this, &OnlinePage::cancelAutoFocus);
-    connect(exposureSpin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
-            this, [this](double) { invalidateAutoFocusResult(); });
-    for (QSpinBox *spin : {zoomSpin_, focusSpin_, irisSpin_}) {
-        connect(spin, QOverload<int>::of(&QSpinBox::valueChanged),
-                this, [this](int) { invalidateAutoFocusResult(); });
-    }
-
     updateTriggerModeUi();
 
     return page;
@@ -1058,8 +1013,7 @@ void OnlinePage::toggleLens(bool leftLens)
             return;
         }
 
-        // 打开镜头时控制器可能自动执行回零初始化，耗时比打开相机更长。
-        showPendingMessage(QStringLiteral("正在打开并初始化%1镜头，请稍候……")
+        showPendingMessage(QStringLiteral("正在打开%1镜头控制器（不会自动初始化）……")
                                .arg(leftLens ? QStringLiteral("左") : QStringLiteral("右")));
         workflow_->openLens(side,
                             combo->currentData().toUInt(),
@@ -1096,7 +1050,8 @@ void OnlinePage::chooseSaveDirectory(QLineEdit *pathEdit,
 
 void OnlinePage::refreshCameraParameterUi()
 {
-    if (!exposureSpin_ || !leftTriggerSourceCombo_ || !rightTriggerSourceCombo_) {
+    if (!leftExposureSpin_ || !rightExposureSpin_
+        || !leftTriggerSourceCombo_ || !rightTriggerSourceCombo_) {
         return;
     }
 
@@ -1158,24 +1113,30 @@ void OnlinePage::refreshCameraParameterUi()
         && containsValue(right.triggerMode.values, QStringLiteral("On"))
         && containsValue(right.triggerMode.values, QStringLiteral("Off"));
 
-    cameraParameterRangesReady_ = left.valid && right.valid
-        && left.exposure.available && right.exposure.available;
-    if (cameraParameterRangesReady_) {
-        const double commonMinimum = std::max(left.exposure.minimum, right.exposure.minimum);
-        const double commonMaximum = std::min(left.exposure.maximum, right.exposure.maximum);
-        cameraParameterRangesReady_ = commonMinimum <= commonMaximum;
-        if (cameraParameterRangesReady_) {
-            const double oldValue = exposureSpin_->value();
-            const QSignalBlocker blocker(exposureSpin_);
-            exposureSpin_->setRange(commonMinimum, commonMaximum);
-            exposureSpin_->setValue(std::max(commonMinimum, std::min(commonMaximum, oldValue)));
+    auto applyExposureRange = [](QDoubleSpinBox *spin,
+                                 const OnlineCameraParameterSnapshot &snapshot,
+                                 bool open,
+                                 bool &ready) {
+        ready = open && snapshot.valid
+            && snapshot.exposure.available && snapshot.exposure.writable
+            && snapshot.exposure.minimum <= snapshot.exposure.maximum;
+        if (!ready) {
+            return;
         }
-    }
+        const double oldValue = spin->value();
+        const QSignalBlocker blocker(spin);
+        spin->setRange(snapshot.exposure.minimum, snapshot.exposure.maximum);
+        spin->setValue(std::max(snapshot.exposure.minimum,
+                                std::min(snapshot.exposure.maximum, oldValue)));
+    };
+    applyExposureRange(leftExposureSpin_, left, leftOpen, leftCameraParametersReady_);
+    applyExposureRange(rightExposureSpin_, right, rightOpen, rightCameraParametersReady_);
 }
 
 void OnlinePage::refreshLensParameterUi()
 {
-    if (!zoomSpin_ || !focusSpin_ || !irisSpin_) {
+    if (!leftZoomSlider_ || !leftFocusSlider_ || !leftIrisSlider_
+        || !rightZoomSlider_ || !rightFocusSlider_ || !rightIrisSlider_) {
         return;
     }
 
@@ -1183,29 +1144,118 @@ void OnlinePage::refreshLensParameterUi()
         workflow_->lensParameters(OnlineWorkflow::CameraSide::Left);
     const OnlineLensParameterSnapshot right =
         workflow_->lensParameters(OnlineWorkflow::CameraSide::Right);
-    lensParameterRangesReady_ = left.valid && right.valid;
+    auto applySnapshot = [](const OnlineLensParameterSnapshot &snapshot,
+                            QSlider *zoom,
+                            QSlider *focus,
+                            QSlider *iris,
+                            QLabel *initializationLabel,
+                            bool &ready,
+                            bool &zoomAvailable,
+                            bool &focusAvailable,
+                            bool &irisAvailable,
+                            bool &zoomInitialized,
+                            bool &focusInitialized,
+                            bool &irisInitialized) {
+        const bool zoomReady = snapshot.zoom.available
+            && snapshot.zoom.minimum <= kZoomMinimum
+            && snapshot.zoom.maximum >= kZoomMaximum;
+        const bool focusReady = snapshot.focus.available
+            && snapshot.focus.minimum <= kFocusMinimum
+            && snapshot.focus.maximum >= kFocusMaximum;
+        const bool irisReady = snapshot.iris.available
+            && snapshot.iris.minimum <= kIrisMinimum
+            && snapshot.iris.maximum >= kIrisMaximum;
+        zoomAvailable = snapshot.valid && zoomReady;
+        focusAvailable = snapshot.valid && focusReady;
+        irisAvailable = snapshot.valid && irisReady;
+        ready = snapshot.valid && (zoomAvailable || focusAvailable || irisAvailable);
+        zoomInitialized = zoomAvailable && snapshot.zoom.initialized;
+        focusInitialized = focusAvailable && snapshot.focus.initialized;
+        irisInitialized = irisAvailable && snapshot.iris.initialized;
+        initializationLabel->setText(snapshot.valid
+            ? QStringLiteral("初始化状态：Zoom %1｜Focus %2｜Iris %3")
+                  .arg(zoomInitialized ? QStringLiteral("已完成") : QStringLiteral("未完成"),
+                       focusInitialized ? QStringLiteral("已完成") : QStringLiteral("未完成"),
+                       irisInitialized ? QStringLiteral("已完成") : QStringLiteral("未完成"))
+            : QStringLiteral("初始化状态：镜头未连接"));
+        if (!ready) {
+            return;
+        }
 
-    auto applyCommonRange = [this](QSpinBox *spin,
-                                   const OnlineLensAxisParameters &leftAxis,
-                                   const OnlineLensAxisParameters &rightAxis) {
-        if (!leftAxis.available || !rightAxis.available) {
-            lensParameterRangesReady_ = false;
-            return;
-        }
-        const int commonMinimum = std::max<int>(leftAxis.minimum, rightAxis.minimum);
-        const int commonMaximum = std::min<int>(leftAxis.maximum, rightAxis.maximum);
-        if (commonMinimum > commonMaximum) {
-            lensParameterRangesReady_ = false;
-            return;
-        }
-        setSpinRangeKeepingValue(spin, commonMinimum, commonMaximum);
+        zoom->setProperty("refreshing", true);
+        focus->setProperty("refreshing", true);
+        iris->setProperty("refreshing", true);
+        zoom->setValue(std::max(kZoomMinimum,
+                                std::min(kZoomMaximum, static_cast<int>(snapshot.zoom.current))));
+        focus->setValue(std::max(kFocusMinimum,
+                                 std::min(kFocusMaximum, static_cast<int>(snapshot.focus.current))));
+        iris->setValue(std::max(kIrisMinimum,
+                                std::min(kIrisMaximum, static_cast<int>(snapshot.iris.current))));
+        zoom->setProperty("refreshing", false);
+        focus->setProperty("refreshing", false);
+        iris->setProperty("refreshing", false);
     };
 
-    if (lensParameterRangesReady_) {
-        applyCommonRange(zoomSpin_, left.zoom, right.zoom);
-        applyCommonRange(focusSpin_, left.focus, right.focus);
-        applyCommonRange(irisSpin_, left.iris, right.iris);
+    applySnapshot(left, leftZoomSlider_, leftFocusSlider_, leftIrisSlider_,
+                  leftLensInitializationLabel_, leftLensParametersReady_,
+                  leftZoomAvailable_, leftFocusAvailable_, leftIrisAvailable_,
+                  leftZoomInitialized_, leftFocusInitialized_, leftIrisInitialized_);
+    applySnapshot(right, rightZoomSlider_, rightFocusSlider_, rightIrisSlider_,
+                  rightLensInitializationLabel_, rightLensParametersReady_,
+                  rightZoomAvailable_, rightFocusAvailable_, rightIrisAvailable_,
+                  rightZoomInitialized_, rightFocusInitialized_, rightIrisInitialized_);
+}
+
+void OnlinePage::initializeLensAxes(bool leftLens)
+{
+    const OnlineWorkflow::CameraSide side = leftLens
+        ? OnlineWorkflow::CameraSide::Left
+        : OnlineWorkflow::CameraSide::Right;
+    QCheckBox *zoomCheck = leftLens ? leftZoomInitializeCheck_ : rightZoomInitializeCheck_;
+    QCheckBox *focusCheck = leftLens ? leftFocusInitializeCheck_ : rightFocusInitializeCheck_;
+    QCheckBox *irisCheck = leftLens ? leftIrisInitializeCheck_ : rightIrisInitializeCheck_;
+    const bool initializeZoom = zoomCheck->isChecked()
+        && (leftLens ? leftZoomAvailable_ : rightZoomAvailable_);
+    const bool initializeFocus = focusCheck->isChecked()
+        && (leftLens ? leftFocusAvailable_ : rightFocusAvailable_);
+    const bool initializeIris = irisCheck->isChecked()
+        && (leftLens ? leftIrisAvailable_ : rightIrisAvailable_);
+    if (!workflow_->isLensOpen(side)
+        || (!initializeZoom && !initializeFocus && !initializeIris)) {
+        return;
     }
+
+    showPendingMessage(QStringLiteral("正在初始化%1镜头的选中轴，请稍候……")
+                           .arg(leftLens ? QStringLiteral("左") : QStringLiteral("右")));
+    workflow_->initializeLensAxes(
+        side, initializeZoom, initializeFocus, initializeIris);
+    refreshLensParameterUi();
+    updateCameraConnectionUi();
+}
+
+void OnlinePage::applyLensParameter(bool leftLens, int axis)
+{
+    const OnlineWorkflow::CameraSide side = leftLens
+        ? OnlineWorkflow::CameraSide::Left
+        : OnlineWorkflow::CameraSide::Right;
+    const bool ready = leftLens ? leftLensParametersReady_ : rightLensParametersReady_;
+    if (!ready || workflow_->isCaptureActive() || !workflow_->isLensOpen(side)) {
+        return;
+    }
+
+    QSlider *slider = nullptr;
+    OnlineWorkflow::LensAxis lensAxis = OnlineWorkflow::LensAxis::Zoom;
+    if (axis == 0) {
+        slider = leftLens ? leftZoomSlider_ : rightZoomSlider_;
+    } else if (axis == 1) {
+        slider = leftLens ? leftFocusSlider_ : rightFocusSlider_;
+        lensAxis = OnlineWorkflow::LensAxis::Focus;
+    } else {
+        slider = leftLens ? leftIrisSlider_ : rightIrisSlider_;
+        lensAxis = OnlineWorkflow::LensAxis::Iris;
+    }
+
+    workflow_->setLensAxis(side, lensAxis, static_cast<quint16>(slider->value()));
 }
 
 void OnlinePage::updateTriggerModeUi()
@@ -1217,42 +1267,13 @@ void OnlinePage::updateTriggerModeUi()
         triggerModeCombo_->currentData().toInt());
     externalTriggerPanel_->setEnabled(
         mode == OnlineWorkflow::TriggerMode::External
-        && !workflow_->isCaptureActive()
-        && !workflow_->isAutoFocusActive());
+        && !workflow_->isCaptureActive());
     updateCameraConnectionUi();
 }
 
 void OnlinePage::updateCameraConnectionUi()
 {
     if (!leftCameraCombo_ || !rightCameraCombo_ || !leftLensCombo_ || !rightLensCombo_) {
-        return;
-    }
-
-    const bool autoFocusActive = workflow_->isAutoFocusActive();
-    if (autoFocusActive) {
-        // 工作线程正在独占两台相机和两个镜头。此时不仅禁用操作，
-        // 也不从 GUI 线程读设备控制器的非原子状态，避免与镜头移动并发。
-        modeSwitchButton_->setEnabled(false);
-        for (QComboBox *combo : {leftCameraCombo_, rightCameraCombo_,
-                                 leftLensCombo_, rightLensCombo_, triggerModeCombo_}) {
-            combo->setEnabled(false);
-        }
-        for (QPushButton *button : {scanCamerasButton_, scanLensesButton_,
-                                    openLeftCameraButton_, openRightCameraButton_,
-                                    openLeftLensButton_, openRightLensButton_,
-                                    chooseLeftPathButton_, chooseRightPathButton_,
-                                    startCaptureButton_, stopCaptureButton_}) {
-            button->setEnabled(false);
-        }
-        exposureSpin_->setEnabled(false);
-        zoomSpin_->setEnabled(false);
-        focusSpin_->setEnabled(false);
-        irisSpin_->setEnabled(false);
-        externalTriggerPanel_->setEnabled(false);
-        startCaptureButton_->setText(QStringLiteral("自动对焦中"));
-        flowHintLabel_->setText(QStringLiteral(
-            "自动对焦正在使用临时软触发且不存盘；如需停止，请使用下方“取消”。"));
-        updateAutoFocusUi();
         return;
     }
 
@@ -1267,11 +1288,11 @@ void OnlinePage::updateCameraConnectionUi()
     const auto triggerMode = static_cast<OnlineWorkflow::TriggerMode>(
         triggerModeCombo_->currentData().toInt());
 
-    modeSwitchButton_->setEnabled(!autoFocusActive);
-    leftCameraCombo_->setEnabled(!leftOpen && !anyCapturing && !autoFocusActive);
-    rightCameraCombo_->setEnabled(!rightOpen && !anyCapturing && !autoFocusActive);
-    leftLensCombo_->setEnabled(!leftLensOpen && !anyCapturing && !autoFocusActive);
-    rightLensCombo_->setEnabled(!rightLensOpen && !anyCapturing && !autoFocusActive);
+    modeSwitchButton_->setEnabled(true);
+    leftCameraCombo_->setEnabled(!leftOpen && !anyCapturing);
+    rightCameraCombo_->setEnabled(!rightOpen && !anyCapturing);
+    leftLensCombo_->setEnabled(!leftLensOpen && !anyCapturing);
+    rightLensCombo_->setEnabled(!rightLensOpen && !anyCapturing);
     openLeftCameraButton_->setText(
         leftOpen ? QStringLiteral("关闭左相机") : QStringLiteral("打开左相机"));
     openRightCameraButton_->setText(
@@ -1281,30 +1302,77 @@ void OnlinePage::updateCameraConnectionUi()
     openRightLensButton_->setText(
         rightLensOpen ? QStringLiteral("关闭右镜头") : QStringLiteral("打开右镜头"));
     openLeftCameraButton_->setEnabled(
-        !autoFocusActive && !anyCapturing
+        !anyCapturing
         && (leftOpen || !leftCameraCombo_->currentData().toString().isEmpty()));
     openRightCameraButton_->setEnabled(
-        !autoFocusActive && !anyCapturing
+        !anyCapturing
         && (rightOpen || !rightCameraCombo_->currentData().toString().isEmpty()));
     openLeftLensButton_->setEnabled(
-        !autoFocusActive && !anyCapturing
+        !anyCapturing
         && (leftLensOpen || leftLensCombo_->currentData().isValid()));
     openRightLensButton_->setEnabled(
-        !autoFocusActive && !anyCapturing
+        !anyCapturing
         && (rightLensOpen || rightLensCombo_->currentData().isValid()));
-    scanCamerasButton_->setEnabled(!autoFocusActive && !anyCapturing);
-    scanLensesButton_->setEnabled(!autoFocusActive && !anyCapturing);
+    scanCamerasButton_->setEnabled(!anyCapturing);
+    scanLensesButton_->setEnabled(!anyCapturing);
 
-    chooseLeftPathButton_->setEnabled(!captureActive && !autoFocusActive);
-    chooseRightPathButton_->setEnabled(!captureActive && !autoFocusActive);
-    triggerModeCombo_->setEnabled(!captureActive && !autoFocusActive && leftOpen && rightOpen);
-    exposureSpin_->setEnabled(!captureActive && !autoFocusActive && cameraParameterRangesReady_);
-    zoomSpin_->setEnabled(!captureActive && !autoFocusActive && lensParameterRangesReady_);
-    focusSpin_->setEnabled(!captureActive && !autoFocusActive && lensParameterRangesReady_);
-    irisSpin_->setEnabled(!captureActive && !autoFocusActive && lensParameterRangesReady_);
+    chooseLeftPathButton_->setEnabled(!captureActive);
+    chooseRightPathButton_->setEnabled(!captureActive);
+    triggerModeCombo_->setEnabled(!captureActive && (leftOpen || rightOpen));
+    leftExposureSpin_->setEnabled(
+        !captureActive && leftOpen && leftCameraParametersReady_);
+    rightExposureSpin_->setEnabled(
+        !captureActive && rightOpen && rightCameraParametersReady_);
+    leftZoomSlider_->setEnabled(
+        !captureActive && leftLensOpen && leftLensParametersReady_ && leftZoomInitialized_);
+    leftFocusSlider_->setEnabled(
+        !captureActive && leftLensOpen && leftLensParametersReady_ && leftFocusInitialized_);
+    leftIrisSlider_->setEnabled(
+        !captureActive && leftLensOpen && leftLensParametersReady_ && leftIrisInitialized_);
+    rightZoomSlider_->setEnabled(
+        !captureActive && rightLensOpen && rightLensParametersReady_ && rightZoomInitialized_);
+    rightFocusSlider_->setEnabled(
+        !captureActive && rightLensOpen && rightLensParametersReady_ && rightFocusInitialized_);
+    rightIrisSlider_->setEnabled(
+        !captureActive && rightLensOpen && rightLensParametersReady_ && rightIrisInitialized_);
+
+    leftZoomInitializeCheck_->setEnabled(
+        !captureActive && leftLensOpen && leftZoomAvailable_);
+    leftFocusInitializeCheck_->setEnabled(
+        !captureActive && leftLensOpen && leftFocusAvailable_);
+    leftIrisInitializeCheck_->setEnabled(
+        !captureActive && leftLensOpen && leftIrisAvailable_);
+    rightZoomInitializeCheck_->setEnabled(
+        !captureActive && rightLensOpen && rightZoomAvailable_);
+    rightFocusInitializeCheck_->setEnabled(
+        !captureActive && rightLensOpen && rightFocusAvailable_);
+    rightIrisInitializeCheck_->setEnabled(
+        !captureActive && rightLensOpen && rightIrisAvailable_);
+    const bool leftInitializationSelected =
+        (leftZoomAvailable_ && leftZoomInitializeCheck_->isChecked())
+        || (leftFocusAvailable_ && leftFocusInitializeCheck_->isChecked())
+        || (leftIrisAvailable_ && leftIrisInitializeCheck_->isChecked());
+    const bool rightInitializationSelected =
+        (rightZoomAvailable_ && rightZoomInitializeCheck_->isChecked())
+        || (rightFocusAvailable_ && rightFocusInitializeCheck_->isChecked())
+        || (rightIrisAvailable_ && rightIrisInitializeCheck_->isChecked());
+    initializeLeftLensButton_->setEnabled(
+        !captureActive && leftLensOpen && leftLensParametersReady_
+        && leftInitializationSelected);
+    initializeRightLensButton_->setEnabled(
+        !captureActive && rightLensOpen && rightLensParametersReady_
+        && rightInitializationSelected);
     externalTriggerPanel_->setEnabled(
-        !captureActive && !autoFocusActive
+        !captureActive
         && triggerMode == OnlineWorkflow::TriggerMode::External);
+    for (QComboBox *combo : {leftTriggerSourceCombo_, leftTriggerActivationCombo_,
+                             leftCaptureChannelCombo_}) {
+        combo->setEnabled(externalTriggerPanel_->isEnabled() && leftOpen);
+    }
+    for (QComboBox *combo : {rightTriggerSourceCombo_, rightTriggerActivationCombo_,
+                             rightCaptureChannelCombo_}) {
+        combo->setEnabled(externalTriggerPanel_->isEnabled() && rightOpen);
+    }
 
     const bool leftActivationReady =
         !leftTriggerActivationCombo_->property("parameterAvailable").toBool()
@@ -1313,65 +1381,76 @@ void OnlinePage::updateCameraConnectionUi()
         !rightTriggerActivationCombo_->property("parameterAvailable").toBool()
         || !rightTriggerActivationCombo_->currentData().toString().isEmpty();
     const bool externalParametersReady =
-        !leftTriggerSourceCombo_->currentData().toString().isEmpty()
-        && !rightTriggerSourceCombo_->currentData().toString().isEmpty()
-        && leftActivationReady && rightActivationReady;
-    const bool softwareParametersReady = leftSoftwareTriggerReady_ && rightSoftwareTriggerReady_;
+        (!leftOpen
+         || (!leftTriggerSourceCombo_->currentData().toString().isEmpty()
+             && leftActivationReady))
+        && (!rightOpen
+            || (!rightTriggerSourceCombo_->currentData().toString().isEmpty()
+                && rightActivationReady));
+    const bool softwareParametersReady =
+        (!leftOpen || leftSoftwareTriggerReady_)
+        && (!rightOpen || rightSoftwareTriggerReady_);
     const bool synchronizerReady =
-        (leftCaptureChannelCombo_->currentData().toInt() == 0
-         && rightCaptureChannelCombo_->currentData().toInt() == 0)
+        ((!leftOpen || leftCaptureChannelCombo_->currentData().toInt() == 0)
+         && (!rightOpen || rightCaptureChannelCombo_->currentData().toInt() == 0))
         || workflow_->isSynchronizerConnected();
     const bool triggerReady = triggerMode == OnlineWorkflow::TriggerMode::Software
         ? softwareParametersReady
         : externalParametersReady && synchronizerReady;
-    const bool devicesReady = leftOpen && rightOpen && leftLensOpen && rightLensOpen;
-    const bool pathsReady = !leftSavePathEdit_->text().isEmpty()
-        && !rightSavePathEdit_->text().isEmpty();
+    const bool devicesReady = leftOpen || rightOpen;
+    const bool pathsReady = (!leftOpen || !leftSavePathEdit_->text().isEmpty())
+        && (!rightOpen || !rightSavePathEdit_->text().isEmpty());
+    const bool cameraParametersReady =
+        (!leftOpen || leftCameraParametersReady_)
+        && (!rightOpen || rightCameraParametersReady_);
+    const bool lensParametersReady =
+        (!leftOpen || !leftLensOpen || leftLensParametersReady_)
+        && (!rightOpen || !rightLensOpen || rightLensParametersReady_);
     const bool readyToStart = devicesReady && pathsReady
-        && cameraParameterRangesReady_ && lensParameterRangesReady_ && triggerReady;
+        && cameraParametersReady && lensParametersReady && triggerReady;
 
     if (captureActive && triggerMode == OnlineWorkflow::TriggerMode::Software) {
         startCaptureButton_->setText(QStringLiteral("再次软触发"));
-        startCaptureButton_->setEnabled(!autoFocusActive);
+        startCaptureButton_->setEnabled(true);
     } else {
         startCaptureButton_->setText(captureActive
                                          ? QStringLiteral("采集中")
-                                         : QStringLiteral("同时采集"));
-        startCaptureButton_->setEnabled(!captureActive && !autoFocusActive && readyToStart);
+                                         : QStringLiteral("开始采集"));
+        startCaptureButton_->setEnabled(!captureActive && readyToStart);
     }
-    // 自动对焦的临时采集只能通过“取消”收尾，不走正式停采按钮。
-    stopCaptureButton_->setEnabled(!autoFocusActive && (captureActive || anyCapturing));
+    stopCaptureButton_->setEnabled((captureActive || anyCapturing));
 
     if (captureActive && triggerMode == OnlineWorkflow::TriggerMode::Software) {
         flowHintLabel_->setText(QStringLiteral(
-            "软触发采集中：点击“再次软触发”会依次向左右相机各发送一条指令。"));
+            "软触发采集中：点击“再次软触发”会向当前采集相机发送指令。"));
     } else if (captureActive) {
         flowHintLabel_->setText(QStringLiteral(
             "外触发采集中：相机已进入等待状态；程序只控制已选择的同步器通道。"));
     } else if (!devicesReady) {
         flowHintLabel_->setText(QStringLiteral(
-            "请扫描并打开左右不同的相机和镜头控制器。"));
+            "请扫描并打开任意一侧相机；镜头控制器可按需单独连接。"));
     } else if (!pathsReady) {
-        flowHintLabel_->setText(QStringLiteral("请设置左右相机各自的存图目录。"));
-    } else if (!cameraParameterRangesReady_ || !lensParameterRangesReady_) {
+        flowHintLabel_->setText(QStringLiteral("请为每台已打开的相机设置存图目录。"));
+    } else if (!cameraParametersReady || !lensParametersReady) {
         flowHintLabel_->setText(QStringLiteral(
-            "左右设备没有可用的共同参数范围，请查看状态信息并检查设备型号。"));
+            "已连接设备的参数不可用，请查看状态信息并检查设备型号。"));
     } else if (!triggerReady) {
         flowHintLabel_->setText(triggerMode == OnlineWorkflow::TriggerMode::External
-            ? QStringLiteral("请选择左右外触发输入源/边沿；选择同步器通道时还需连接同步器。")
-            : QStringLiteral("至少一台相机不支持当前软触发设置。"));
+            ? QStringLiteral("请为已打开相机选择外触发输入源/边沿；使用同步器通道时还需连接同步器。")
+            : QStringLiteral("已打开的相机不支持当前软触发设置。"));
     } else {
-        flowHintLabel_->setText(QStringLiteral(
-            "设备和参数已就绪，可以开始双路采集。"));
+        flowHintLabel_->setText(leftOpen && rightOpen
+            ? QStringLiteral("两侧设备和独立参数已就绪，可以开始双路采集。")
+            : QStringLiteral("单侧设备和参数已就绪，可以开始调试采集。"));
     }
 
-    updateAutoFocusUi();
 }
 
 void OnlinePage::startCapture()
 {
     OnlineWorkflow::CaptureSettings captureSettings;
-    captureSettings.exposure = exposureSpin_->value();
+    captureSettings.leftExposure = leftExposureSpin_->value();
+    captureSettings.rightExposure = rightExposureSpin_->value();
     captureSettings.triggerMode = static_cast<OnlineWorkflow::TriggerMode>(
         triggerModeCombo_->currentData().toInt());
     captureSettings.leftTriggerSource = leftTriggerSourceCombo_->currentData().toString();
@@ -1383,13 +1462,17 @@ void OnlinePage::startCapture()
     captureSettings.leftSynchronizerChannel = leftCaptureChannelCombo_->currentData().toInt();
     captureSettings.rightSynchronizerChannel = rightCaptureChannelCombo_->currentData().toInt();
 
-    OnlineWorkflow::LensSettings lensSettings;
-    lensSettings.zoom = static_cast<quint16>(zoomSpin_->value());
-    lensSettings.focus = static_cast<quint16>(focusSpin_->value());
-    lensSettings.iris = static_cast<quint16>(irisSpin_->value());
-    lensSettings.keepCurrentPositions = autoFocusResultReady_;
+    OnlineWorkflow::LensSettings leftLensSettings;
+    leftLensSettings.zoom = static_cast<quint16>(leftZoomSlider_->value());
+    leftLensSettings.focus = static_cast<quint16>(leftFocusSlider_->value());
+    leftLensSettings.iris = static_cast<quint16>(leftIrisSlider_->value());
 
-    workflow_->startCapture(captureSettings, lensSettings);
+    OnlineWorkflow::LensSettings rightLensSettings;
+    rightLensSettings.zoom = static_cast<quint16>(rightZoomSlider_->value());
+    rightLensSettings.focus = static_cast<quint16>(rightFocusSlider_->value());
+    rightLensSettings.iris = static_cast<quint16>(rightIrisSlider_->value());
+
+    workflow_->startCapture(captureSettings, leftLensSettings, rightLensSettings);
     updateCameraConnectionUi();
 }
 
@@ -1397,122 +1480,6 @@ void OnlinePage::stopCapture()
 {
     workflow_->stopCapture();
     updateCameraConnectionUi();
-}
-
-void OnlinePage::captureAutoFocusReference()
-{
-    if (workflow_->captureAutoFocusReference(exposureSpin_->value())) {
-        invalidateAutoFocusResult();
-        autoFocusStatusLabel_->setText(QStringLiteral("正在软触发获取左右 ROI 参考帧……"));
-    }
-    updateCameraConnectionUi();
-}
-
-void OnlinePage::startAutoFocus()
-{
-    OnlineAutoFocusRequest request;
-    request.cameraExposure = exposureSpin_->value();
-    request.leftRoi = leftPreviewView_->selectedImageRoi();
-    request.rightRoi = rightPreviewView_->selectedImageRoi();
-    request.leftReferenceFrame = leftLastFrame_;
-    request.rightReferenceFrame = rightLastFrame_;
-
-    invalidateAutoFocusResult();
-    if (workflow_->startAutoFocus(request)) {
-        autoFocusStatusLabel_->setText(QStringLiteral(
-            "已启动：将按左镜头、右镜头的顺序执行粗曝光、粗对焦、细曝光、细对焦。"));
-    }
-    updateCameraConnectionUi();
-}
-
-void OnlinePage::cancelAutoFocus()
-{
-    workflow_->cancelAutoFocus();
-    autoFocusStatusLabel_->setText(QStringLiteral("正在取消，等待当前镜头移动或取帧安全结束……"));
-    updateAutoFocusUi();
-}
-
-void OnlinePage::clearAutoFocusRoi(bool leftCamera)
-{
-    RoiImageView *view = leftCamera ? leftPreviewView_ : rightPreviewView_;
-    view->setSelectedImageRoi(QRect());
-    handleAutoFocusRoiChanged(leftCamera, QRect());
-}
-
-void OnlinePage::handleAutoFocusRoiChanged(bool leftCamera, const QRect &roi)
-{
-    invalidateAutoFocusResult();
-    const QString sideName = leftCamera ? QStringLiteral("左") : QStringLiteral("右");
-    if (roi.isValid()) {
-        autoFocusStatusLabel_->setText(
-            QStringLiteral("已选%1 ROI：(%2,%3,%4×%5)。%6")
-                .arg(sideName)
-                .arg(roi.x())
-                .arg(roi.y())
-                .arg(roi.width())
-                .arg(roi.height())
-                .arg(QStringLiteral("只选一侧时会在另一侧做模板匹配。")));
-    } else {
-        autoFocusStatusLabel_->setText(
-            QStringLiteral("已清除%1 ROI。").arg(sideName));
-    }
-    updateAutoFocusUi();
-}
-
-void OnlinePage::invalidateAutoFocusResult(const QString &reason)
-{
-    if (!autoFocusResultReady_) {
-        return;
-    }
-    autoFocusResultReady_ = false;
-    autoFocusResultLabel_->setText(reason.isEmpty()
-        ? QStringLiteral("设备、参数或 ROI 已改变，上次自动对焦结果已失效。")
-        : reason);
-}
-
-void OnlinePage::updateAutoFocusUi()
-{
-    if (!captureAutoFocusReferenceButton_ || !leftPreviewView_ || !rightPreviewView_) {
-        return;
-    }
-
-    const bool active = workflow_->isAutoFocusActive();
-    if (active) {
-        captureAutoFocusReferenceButton_->setEnabled(false);
-        startAutoFocusButton_->setEnabled(false);
-        cancelAutoFocusButton_->setEnabled(true);
-        clearLeftRoiButton_->setEnabled(false);
-        clearRightRoiButton_->setEnabled(false);
-        leftPreviewView_->setSelectionEnabled(false);
-        rightPreviewView_->setSelectionEnabled(false);
-        return;
-    }
-
-    const bool captureActive = workflow_->isCaptureActive();
-    const bool leftCameraOpen = workflow_->isCameraOpen(OnlineWorkflow::CameraSide::Left);
-    const bool rightCameraOpen = workflow_->isCameraOpen(OnlineWorkflow::CameraSide::Right);
-    const bool leftLensOpen = workflow_->isLensOpen(OnlineWorkflow::CameraSide::Left);
-    const bool rightLensOpen = workflow_->isLensOpen(OnlineWorkflow::CameraSide::Right);
-    const bool camerasIdle = !workflow_->isCameraCapturing(OnlineWorkflow::CameraSide::Left)
-        && !workflow_->isCameraCapturing(OnlineWorkflow::CameraSide::Right);
-    const bool camerasReady = leftCameraOpen && rightCameraOpen
-        && cameraParameterRangesReady_ && leftSoftwareTriggerReady_ && rightSoftwareTriggerReady_;
-    const bool lensesReady = leftLensOpen && rightLensOpen && lensParameterRangesReady_;
-    const bool hasLeftRoi = leftPreviewView_->selectedImageRoi().isValid();
-    const bool hasRightRoi = rightPreviewView_->selectedImageRoi().isValid();
-    const bool oneSidedRoiHasReferences = hasLeftRoi == hasRightRoi
-        || (!leftLastFrame_.isNull() && !rightLastFrame_.isNull());
-
-    captureAutoFocusReferenceButton_->setEnabled(
-        !active && !captureActive && camerasIdle && camerasReady);
-    startAutoFocusButton_->setEnabled(
-        !active && !captureActive && camerasIdle && camerasReady && lensesReady
-        && oneSidedRoiHasReferences);
-    cancelAutoFocusButton_->setEnabled(active);
-    clearLeftRoiButton_->setEnabled(!active && hasLeftRoi);
-    clearRightRoiButton_->setEnabled(!active && hasRightRoi);
-    leftPreviewView_->setSelectionEnabled(!active);
-    rightPreviewView_->setSelectionEnabled(!active);
 }
 
 void OnlinePage::handleCameraFrame(bool leftCamera,
@@ -1530,7 +1497,6 @@ void OnlinePage::handleCameraFrame(bool leftCamera,
         rightLastFrame_ = image;
         updatePreview(rightPreviewView_, rightLastFrame_, QStringLiteral("右相机预览"));
     }
-    updateAutoFocusUi();
 }
 
 void OnlinePage::updatePreview(RoiImageView *view, const QImage &image, const QString &emptyText)
@@ -1544,8 +1510,7 @@ void OnlinePage::updatePreview(RoiImageView *view, const QImage &image, const QS
         return;
     }
 
-    // ROI 保存原图坐标，在连续预览帧之间不应每帧被清空。
-    view->updateImagePreservingSelection(QPixmap::fromImage(image));
+    view->setImage(QPixmap::fromImage(image));
 }
 
 void OnlinePage::resizeEvent(QResizeEvent *event)

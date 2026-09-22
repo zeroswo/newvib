@@ -2,14 +2,10 @@
 #define ONLINEWORKFLOW_H
 
 #include <QImage>
-#include <QMetaType>
 #include <QObject>
-#include <QRect>
 #include <QString>
 #include <QStringList>
 #include <QVector>
-
-#include <memory>
 
 class CameraController;
 class GimbalController;
@@ -60,6 +56,7 @@ struct OnlineLensDeviceInfo
 struct OnlineLensAxisParameters
 {
     bool available = false;
+    bool initialized = false;
     quint16 minimum = 0;
     quint16 maximum = 0;
     quint16 current = 0;
@@ -72,43 +69,6 @@ struct OnlineLensParameterSnapshot
     OnlineLensAxisParameters focus;
     OnlineLensAxisParameters iris;
 };
-
-// 单侧自动对焦完成后保留的结果。左右镜头独立寻优，所以不能再用一组公共
-// Focus/Iris 数值表示最终位置。
-struct OnlineAutoFocusSideResult
-{
-    bool valid = false;
-    quint16 zoom = 0;
-    quint16 focusMinimum = 0;
-    quint16 focusMaximum = 0;
-    quint16 bestFocus = 0;
-    quint16 bestIris = 0;
-    double finalScore = 0.0;
-    QRect evaluationRoi;
-    bool roiMatchedFromOtherSide = false;
-    // 仅模板匹配侧有效，用于实机标定单 ROI 的置信度门槛。
-    double roiMatchScore = 0.0;
-    double roiMatchPeakMargin = 0.0;
-};
-
-struct OnlineAutoFocusResult
-{
-    OnlineAutoFocusSideResult left;
-    OnlineAutoFocusSideResult right;
-};
-
-struct OnlineAutoFocusRequest
-{
-    // “自动曝光”按参考工程的定义优化镜头 Iris；相机曝光时间在整个搜索中固定。
-    double cameraExposure = 1000.0;
-    QRect leftRoi;
-    QRect rightRoi;
-    QImage leftReferenceFrame;
-    QImage rightReferenceFrame;
-};
-
-Q_DECLARE_METATYPE(OnlineLensParameterSnapshot)
-Q_DECLARE_METATYPE(OnlineAutoFocusResult)
 
 // 在线测量的设备流程层。
 // 页面只负责收集用户输入和显示结果；设备占用检查、参数校验、回滚和生命周期由这里统一管理。
@@ -129,6 +89,13 @@ public:
     };
     Q_ENUM(TriggerMode)
 
+    enum class LensAxis {
+        Zoom,
+        Focus,
+        Iris
+    };
+    Q_ENUM(LensAxis)
+
     enum class GimbalDirection {
         Up,
         Down,
@@ -143,7 +110,8 @@ public:
 
     struct CaptureSettings
     {
-        double exposure = 1000.0;
+        double leftExposure = 1000.0;
+        double rightExposure = 1000.0;
         TriggerMode triggerMode = TriggerMode::Software;
         QString leftTriggerSource;
         QString rightTriggerSource;
@@ -159,9 +127,6 @@ public:
         quint16 zoom = 0;
         quint16 focus = 0;
         quint16 iris = 0;
-        // 自动对焦后左右 Focus/Iris 通常不同。为 true 时，开始正式采集不再
-        // 用页面上的公共值覆盖两只镜头当前已经寻优好的位置。
-        bool keepCurrentPositions = false;
     };
 
     explicit OnlineWorkflow(QObject *parent = nullptr);
@@ -186,18 +151,16 @@ public:
     quint32 lensDeviceIndex(CameraSide side) const;
     QString lensSerialNumber(CameraSide side) const;
     OnlineLensParameterSnapshot lensParameters(CameraSide side) const;
+    bool initializeLensAxes(CameraSide side, bool zoom, bool focus, bool iris);
+    bool setLensAxis(CameraSide side, LensAxis axis, quint16 value);
+    bool setLensSettings(CameraSide side, const LensSettings &settings);
 
     bool startCapture(const CaptureSettings &captureSettings,
-                      const LensSettings &lensSettings);
+                      const LensSettings &leftLensSettings,
+                      const LensSettings &rightLensSettings);
     void stopCapture();
     bool isCaptureActive() const;
     TriggerMode activeTriggerMode() const;
-
-    // 获取一对不存盘的软触发参考帧，供用户在左右预览上框选 ROI。
-    bool captureAutoFocusReference(double cameraExposure);
-    bool startAutoFocus(const OnlineAutoFocusRequest &request);
-    void cancelAutoFocus();
-    bool isAutoFocusActive() const;
 
     QStringList availableSerialPorts() const;
 
@@ -241,14 +204,6 @@ signals:
     void lensParametersChanged(OnlineWorkflow::CameraSide side,
                                const OnlineLensParameterSnapshot &parameters);
     void captureActiveChanged(bool active);
-    void autoFocusActiveChanged(bool active);
-    void autoFocusReferenceCaptured(const QImage &leftImage, const QImage &rightImage);
-    void autoFocusProgress(OnlineWorkflow::CameraSide side,
-                           const QString &stage,
-                           quint16 candidate,
-                           double score);
-    void autoFocusCompleted(const OnlineAutoFocusResult &result);
-    void autoFocusFailed(const QString &message);
     void gimbalConnectionChanged(bool connected);
     void synchronizerConnectionChanged(bool connected);
     void gimbalPanAngleReceived(double degrees);
@@ -265,25 +220,15 @@ private:
     QString cameraName(CameraSide side) const;
     void connectCameraSignals(CameraController *controller, CameraSide side);
     void connectLensSignals(LensController *controller, CameraSide side);
-    bool validateLensSettings(const LensSettings &settings, QString *errorMessage) const;
-    bool applyLensSettings(const LensSettings &settings);
+    bool validateLensSettings(CameraSide side,
+                              const LensSettings &settings,
+                              QString *errorMessage) const;
+    bool applyLensSettings(CameraSide side, const LensSettings &settings);
     bool validateCameraSettings(const CaptureSettings &settings,
                                 const OnlineCameraParameterSnapshot &left,
                                 const OnlineCameraParameterSnapshot &right,
                                 QString *errorMessage) const;
     bool configureCameras(const CaptureSettings &settings);
-    bool beginAutoFocusOperation(bool referenceOnly,
-                                 double cameraExposure,
-                                 const OnlineAutoFocusRequest &request);
-    bool prepareAutoFocusCameras(double cameraExposure);
-    void finishAutoFocusOperation();
-    void shutdownAutoFocusOperation();
-    bool restoreAutoFocusCameraState(QString *errorMessage = nullptr);
-    bool rejectWhileAutoFocusing(const QString &action);
-    void postAutoFocusProgress(CameraSide side,
-                               const QString &stage,
-                               quint16 candidate,
-                               double score);
     bool triggerSoftwarePair();
     bool queueExternalOutputs(bool enabled);
     void reportCameraError(CameraSide side, const QString &message);
@@ -297,10 +242,9 @@ private:
     GimbalController *gimbalController_ = nullptr;
     SynchronizerController *synchronizerController_ = nullptr;
     bool captureActive_ = false;
+    bool activeLeftCamera_ = false;
+    bool activeRightCamera_ = false;
     CaptureSettings activeCaptureSettings_;
-    bool autoFocusActive_ = false;
-    struct AutoFocusOperation;
-    std::unique_ptr<AutoFocusOperation> autoFocusOperation_;
 };
 
 #endif // ONLINEWORKFLOW_H

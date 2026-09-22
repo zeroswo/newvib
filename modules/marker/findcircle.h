@@ -29,7 +29,7 @@ enum class BoundaryPolarity {
     DarkInsideBrightOutside = 2
 };
 
-// 最终 marker 对应轮廓在“碎弧重连 + 首尾闭合复验”后的闭合状态。
+// 最终轮廓的拓扑闭合状态：原始像素闭环或 GPU 弧段索引图真正成环。
 // - 顺/逆单椭圆只读取 single；
 // - 同心双椭圆只读取 inner 和 outer；
 // type 决定哪些字段有效，未使用字段保持 false。
@@ -40,7 +40,8 @@ struct MarkerContourClosure {
 };
 
 struct Point2D {
-    // x/y 是当前输入图（或 ROI）中的拟合中心；调用方负责叠加 ROI 偏移。
+    // findcircle/fitellipse 输出已叠加传入的 ROI 偏移；调用方不要重复叠加。
+    // 当前是单椭圆中心或经验融合中心，并非已做透视偏心校正的实体圆心。
     double x = 0.0;
     double y = 0.0;
     EllipseMarkerType type = EllipseMarkerType::ClockwiseSingleEllipse;

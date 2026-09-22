@@ -1,5 +1,6 @@
 #include "developerpage.h"
 
+#include "autoimagingtestwidget.h"
 #include "cameracontroller.h"
 #include "findcircle.h"
 #include "markermatcher.h"
@@ -364,6 +365,9 @@ DeveloperPage::DeveloperPage(QWidget *parent)
     cameraLayout->addWidget(cameraStatusLabel_);
     rootLayout->addWidget(cameraBox);
 
+    autoImagingTestWidget_ = new AutoImagingTestWidget(cameraController_.get(), content);
+    rootLayout->addWidget(autoImagingTestWidget_);
+
     // 单图轮廓测试与双图匹配解决的是两个不同问题，必须同时保留：
     // 前者逐阶段观察 findcircle 的边缘、链、弧段分类和拟合结果；
     // 后者只检查两张图片最终标志点之间的对应关系。
@@ -596,6 +600,8 @@ DeveloperPage::DeveloperPage(QWidget *parent)
                         .arg(dropped)
                         .arg(lastPath.isEmpty() ? QString() : QString("；最近文件：%1").arg(lastPath)));
             });
+    connect(autoImagingTestWidget_, &AutoImagingTestWidget::runningChanged,
+            this, [this](bool) { updateCameraUiState(); });
 
     updateCameraUiState();
 
@@ -607,6 +613,9 @@ DeveloperPage::DeveloperPage(QWidget *parent)
 
 DeveloperPage::~DeveloperPage()
 {
+    if (autoImagingTestWidget_) {
+        autoImagingTestWidget_->stopTestAndWait();
+    }
     if (cameraController_) {
         disconnect(cameraController_.get(), nullptr, this, nullptr);
         cameraController_->setSaveEnabled(false);
@@ -617,6 +626,9 @@ DeveloperPage::~DeveloperPage()
 
 void DeveloperPage::hideEvent(QHideEvent *event)
 {
+    if (autoImagingTestWidget_) {
+        autoImagingTestWidget_->stopTestAndWait();
+    }
     if (cameraController_ && cameraController_->isOpen() && !event->spontaneous()) {
         closeCamera();
         if (!cameraController_->isOpen()) {
@@ -1070,14 +1082,15 @@ void DeveloperPage::updateCameraUiState()
 {
     const bool open = cameraController_ && cameraController_->isOpen();
     const bool capturing = cameraController_ && cameraController_->isCapturing();
+    const bool autoTestRunning = autoImagingTestWidget_ && autoImagingTestWidget_->isRunning();
     const bool hasSelection = cameraDeviceCombo_ && !cameraDeviceCombo_->currentData().toString().isEmpty();
 
-    scanCameraButton_->setEnabled(!open);
-    cameraDeviceCombo_->setEnabled(!open);
-    openCameraButton_->setEnabled(!open && hasSelection);
-    closeCameraButton_->setEnabled(open);
+    scanCameraButton_->setEnabled(!open && !autoTestRunning);
+    cameraDeviceCombo_->setEnabled(!open && !autoTestRunning);
+    openCameraButton_->setEnabled(!open && hasSelection && !autoTestRunning);
+    closeCameraButton_->setEnabled(open && !autoTestRunning);
 
-    const bool canEditParameters = open && !capturing;
+    const bool canEditParameters = open && !capturing && !autoTestRunning;
     for (QWidget *widget : {static_cast<QWidget *>(cameraExposureSpin_),
                             static_cast<QWidget *>(cameraGainSpin_),
                             static_cast<QWidget *>(cameraFrameRateSpin_),
@@ -1107,15 +1120,15 @@ void DeveloperPage::updateCameraUiState()
     }
     applyCameraParametersButton_->setEnabled(canEditParameters);
 
-    cameraSaveCheck_->setEnabled(open);
-    cameraSavePathEdit_->setEnabled(open);
-    chooseCameraSavePathButton_->setEnabled(open);
-    startCameraCaptureButton_->setEnabled(open && !capturing);
-    stopCameraCaptureButton_->setEnabled(capturing);
+    cameraSaveCheck_->setEnabled(open && !autoTestRunning);
+    cameraSavePathEdit_->setEnabled(open && !autoTestRunning);
+    chooseCameraSavePathButton_->setEnabled(open && !autoTestRunning);
+    startCameraCaptureButton_->setEnabled(open && !capturing && !autoTestRunning);
+    stopCameraCaptureButton_->setEnabled(capturing && !autoTestRunning);
     const bool softwareTriggerSelected = cameraTriggerModeCombo_->currentText().compare("On", Qt::CaseInsensitive) == 0
         && cameraTriggerSourceCombo_->currentText().compare("Software", Qt::CaseInsensitive) == 0;
     softwareTriggerButton_->setEnabled(
-        capturing && cameraSoftwareTriggerImplemented_ && softwareTriggerSelected);
+        capturing && !autoTestRunning && cameraSoftwareTriggerImplemented_ && softwareTriggerSelected);
     softwareTriggerButton_->setToolTip(
         softwareTriggerSelected
             ? QStringLiteral("向正在采集的相机发送 TriggerSoftware 命令")

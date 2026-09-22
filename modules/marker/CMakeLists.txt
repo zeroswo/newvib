@@ -31,7 +31,6 @@ target_compile_options(marker
 
 # 添加 CUDA 头文件路径
 target_include_directories(marker PRIVATE
-    "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.4/include"
 )
 
 target_link_libraries(marker PRIVATE

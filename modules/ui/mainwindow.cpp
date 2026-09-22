@@ -57,7 +57,7 @@ void MainWindow::buildUi()
     statusBar()->setStyleSheet("QStatusBar { min-height: 30px; font-size: 14px; color: #52606d; }");
     statusBar()->showMessage("就绪");
 
-    switchPage(0);
+    switchPage(1);
 }
 
 QWidget *MainWindow::createNavigationPanel()
@@ -81,7 +81,7 @@ QWidget *MainWindow::createNavigationPanel()
     layout->addSpacing(28);
 
     offlineButton_ = createNavigationButton("离线测量");
-    onlineButton_ = createNavigationButton("在线采集");
+    onlineButton_ = createNavigationButton("在线测量");
     developerButton_ = createNavigationButton("开发者测试");
 
     layout->addWidget(offlineButton_);
@@ -138,7 +138,7 @@ void MainWindow::switchPage(int index)
         statusBar()->showMessage("离线测量：请选择包含 L/R 子目录的左右图数据目录");
         break;
     case 1:
-        statusBar()->showMessage("在线采集：选择设备并配置采集参数");
+        statusBar()->showMessage("在线测量：选择一台或两台设备并配置独立参数");
         break;
     case 2:
         statusBar()->showMessage("开发者测试：相机、镜头、检测与重建功能调试入口");

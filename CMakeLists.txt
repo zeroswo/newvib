@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
-
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_CUDA_STANDARD 17)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 # =====================================================
 # Project
 # =====================================================
@@ -13,10 +17,8 @@ project(vibration VERSION 0.1.0 LANGUAGES C CXX CUDA)
 # =====================================================
 if(USECUDA)
     set(CMAKE_CUDA_ARCHITECTURES 86)
-    set(CUDAToolkit_ROOT "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.4")
-    find_package(CUDAToolkit REQUIRED)
+    find_package(CUDAToolkit 12.4 REQUIRED)
 endif()
-
 # =====================================================
 # Qt
 # =====================================================
@@ -30,9 +32,9 @@ find_package(OpenGL REQUIRED)
 # =====================================================
 # OpenCV
 # =====================================================
-set(OpenCV_INCLUDE_DIR "D:/opencv_vs/install/include")
-set(OpenCV_LIB_DIR     "D:/opencv_vs/install/x64/vc17/lib")
-set(OpenCV_BIN_DIR     "D:/opencv_vs/install/x64/vc17/bin")
+set(OpenCV_INCLUDE_DIR "D:/opencv/install/include")
+set(OpenCV_LIB_DIR     "D:/opencv/install/x64/vc17/lib")
+set(OpenCV_BIN_DIR     "D:/opencv/install/x64/vc17/bin")
 
 include_directories(${OpenCV_INCLUDE_DIR})
 
@@ -42,6 +44,7 @@ set(OpenCV_LIB_RELEASE "${OpenCV_LIB_DIR}/opencv_world4100.lib")
 # =====================================================
 # vcpkg
 # =====================================================
+
 include(D:/src/vcpkg/scripts/buildsystems/vcpkg.cmake)
 include_directories("D:/src/vcpkg/installed/x64-windows/include")
 
@@ -56,20 +59,12 @@ find_package(Boost REQUIRED COMPONENTS thread)
 include_directories(${Boost_INCLUDE_DIRS})
 include_directories(${OPENGL_INCLUDE_DIR})
 # =====================================================
-# QGLViewer
-# =====================================================
-set(QGLViewer_LIBS_PATH D:/libQGLViewer-main/libQGLViewer-main/QGLViewer)
-file(GLOB QGLViewer_LIBS   "${QGLViewer_LIBS_PATH}/QGLViewer2.lib")
-file(GLOB QGLViewer_LIBS_D "${QGLViewer_LIBS_PATH}/QGLViewerd2.lib")
-include_directories("D:/libQGLViewer-main/libQGLViewer-main")
-
-# =====================================================
 # 模块
 # =====================================================
 add_subdirectory(modules/camera)
 add_subdirectory(modules/lens)
 add_subdirectory(modules/serial)
-add_subdirectory(modules/autofocus)
+add_subdirectory(modules/autoimaging)
 add_subdirectory(modules/marker)
 add_subdirectory(modules/workflow)
 add_subdirectory(modules/ui)
@@ -89,7 +84,6 @@ target_link_libraries(vibration PRIVATE
 
     camera
     lens
-    autofocus
     marker
     ui
 )
@@ -102,7 +96,6 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         ${OpenCV_LIB_DEBUG}
         ${PCL_LIBRARIES}
         Boost::thread
-        ${QGLViewer_LIBS_D}
         ${OPENGL_LIBRARIES}
         CUDA::cudart
         CUDA::cufft
@@ -113,7 +106,6 @@ else()
         ${OpenCV_LIB_RELEASE}
         ${PCL_LIBRARIES}
         Boost::thread
-        ${QGLViewer_LIBS}
         ${OPENGL_LIBRARIES}
         CUDA::cudart
         CUDA::cufft

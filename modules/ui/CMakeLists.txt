@@ -12,6 +12,8 @@ add_library(ui STATIC
     onlinepage.cpp
     developerpage.h
     developerpage.cpp
+    autoimagingtestwidget.h
+    autoimagingtestwidget.cpp
     roiimageview.h
     roiimageview.cpp
 )
@@ -39,9 +41,8 @@ target_link_libraries(ui
         Qt5::Widgets
         Qt5::Charts
         workflow
+        autoimaging
         camera
-        autofocus
         lens
         marker
 )
-

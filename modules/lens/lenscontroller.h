@@ -2,7 +2,6 @@
 #define LENSCONTROLLER_H
 
 #include <QObject>
-#include <QMetaType>
 #include <QString>
 #include <QVector>
 
@@ -19,6 +18,7 @@ struct LensAxisParameters
 {
     // available=false 表示当前镜头没有实现这个轴，页面不能让用户设置它。
     bool available = false;
+    bool initialized = false;
     quint16 minimum = 0;
     quint16 maximum = 0;
     quint16 current = 0;
@@ -31,9 +31,6 @@ struct LensParameterSnapshot
     LensAxisParameters focus;
     LensAxisParameters iris;
 };
-
-// 自动对焦在工作线程移动镜头，parametersChanged 因此可能跨线程排队。
-Q_DECLARE_METATYPE(LensParameterSnapshot)
 
 // 每个实例持有独立 CP2112 句柄，供左右镜头同时连接。
 // 旧 LEN 类和厂商 C 示例保留不变，新业务工作流只使用本控制器。
@@ -61,6 +58,10 @@ public:
     QString serialNumber() const;
 
     LensParameterSnapshot parameters() const;
+    bool initializeAxes(bool zoom,
+                        bool focus,
+                        bool iris,
+                        QString *errorMessage = nullptr);
     bool setZoom(quint16 position, QString *errorMessage = nullptr);
     bool setFocus(quint16 position, QString *errorMessage = nullptr);
     bool setIris(quint16 position, QString *errorMessage = nullptr);

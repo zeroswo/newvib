@@ -68,14 +68,6 @@ public:
     void stopCapture();
     bool softwareTrigger(QString *errorMessage = nullptr);
 
-    // 为自动对焦等后台任务执行一次“软触发 -> 等待新内存帧”。
-    // 返回值是脱离 SDK 缓冲区的深拷贝，测量帧不会进入存图队列。
-    // 这是阻塞接口，只能从非 GUI 工作线程调用；相机必须已经处于
-    // TriggerMode=On、TriggerSource=Software 的采集状态。
-    bool captureSoftwareFrame(QImage *image,
-                              int timeoutMs,
-                              QString *errorMessage = nullptr);
-
     bool isOpen() const;
     bool isCapturing() const;
     QString serialNumber() const;

@@ -28,5 +28,4 @@ target_link_libraries(workflow
         camera
         lens
         serial
-        autofocus
 )

@@ -3,11 +3,9 @@
 #include "GalaxyIncludes.h"
 
 #include <QByteArray>
-#include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
-#include <QThread>
 
 #include <atomic>
 #include <chrono>
@@ -170,26 +168,9 @@ struct CameraController::Impl : public ICaptureEventHandler
 
     std::atomic<std::int64_t> lastPreviewMilliseconds{0};
 
-    // 普通软件触发、自动对焦的阻塞软触发以及 AcquisitionStop 共享这把锁。
-    // 它保证停止采集不会和另一个线程正在发送的 TriggerSoftware 命令交叉执行。
+    // 软件触发与 AcquisitionStop 共享这把锁，避免停采和触发命令交叉执行。
     std::mutex softwareTriggerMutex;
     std::atomic<bool> captureCommandsEnabled{false};
-
-    // 自动对焦只允许每台相机同时存在一个阻塞取帧请求。回调先递增内部帧序号，
-    // 再把严格晚于触发前基线的第一张有效图交给等待线程。
-    std::mutex softwareFrameMutex;
-    std::condition_variable softwareFrameCondition;
-    std::atomic<unsigned int> softwareFrameWaiterCount{0};
-    std::atomic<quint64> softwareFrameSequence{0};
-    std::atomic<bool> softwareFrameSaveSuppressionArmed{false};
-    bool softwareFrameRequestActive = false;
-    bool softwareFrameRequestArmed = false;
-    bool softwareFrameReady = false;
-    bool softwareFrameInterrupted = false;
-    quint64 softwareFrameBaseline = 0;
-    quint64 softwareFrameSaveSuppressionBaseline = 0;
-    QImage softwareFrameImage;
-    QString softwareFrameFailure;
 
     std::mutex callbackActivityMutex;
     std::condition_variable callbackActivityCondition;
@@ -266,70 +247,6 @@ struct CameraController::Impl : public ICaptureEventHandler
     {
         std::unique_lock<std::mutex> lock(callbackActivityMutex);
         callbackActivityCondition.wait(lock, [this]() { return activeCallbacks == 0; });
-    }
-
-    void cancelSoftwareFrameRequest(const QString &message)
-    {
-        bool notify = false;
-        {
-            std::lock_guard<std::mutex> lock(softwareFrameMutex);
-            if (softwareFrameRequestActive) {
-                // 停采/关闭优先于已经到达但尚未被等待线程取走的帧。
-                softwareFrameInterrupted = true;
-                softwareFrameReady = false;
-                softwareFrameImage = QImage();
-                softwareFrameFailure = message;
-                notify = true;
-            }
-        }
-        if (notify) {
-            softwareFrameCondition.notify_all();
-        }
-    }
-
-    void failPendingSoftwareFrameRequest(const QString &message)
-    {
-        bool notify = false;
-        {
-            std::lock_guard<std::mutex> lock(softwareFrameMutex);
-            if (softwareFrameRequestActive && !softwareFrameReady
-                && !softwareFrameInterrupted) {
-                softwareFrameInterrupted = true;
-                softwareFrameFailure = message;
-                notify = true;
-            }
-        }
-        if (notify) {
-            softwareFrameCondition.notify_all();
-        }
-    }
-
-    void resetSoftwareFrameRequestLocked()
-    {
-        softwareFrameRequestActive = false;
-        softwareFrameRequestArmed = false;
-        softwareFrameReady = false;
-        softwareFrameInterrupted = false;
-        softwareFrameBaseline = 0;
-        softwareFrameImage = QImage();
-        softwareFrameFailure.clear();
-        softwareFrameWaiterCount.fetch_sub(1, std::memory_order_release);
-        softwareFrameCondition.notify_all();
-    }
-
-    void clearSoftwareFrameSaveSuppression()
-    {
-        std::lock_guard<std::mutex> lock(softwareFrameMutex);
-        softwareFrameSaveSuppressionArmed.store(false, std::memory_order_release);
-        softwareFrameSaveSuppressionBaseline = 0;
-    }
-
-    void waitForSoftwareFrameWaiters()
-    {
-        std::unique_lock<std::mutex> lock(softwareFrameMutex);
-        softwareFrameCondition.wait(lock, [this]() {
-            return softwareFrameWaiterCount.load(std::memory_order_acquire) == 0;
-        });
     }
 
     bool ensureRuntime(QString *errorMessage)
@@ -540,7 +457,6 @@ struct CameraController::Impl : public ICaptureEventHandler
             // 必须在 StartGrab/AcquisitionStart 之前完成回调共享状态初始化；
             // 设备启动后，SDK 线程可能立即进入 DoOnImageCaptured()。
             lastPreviewMilliseconds.store(0);
-            clearSoftwareFrameSaveSuppression();
             setCallbacksAccepted(true);
 
             if (!callbackRegistered) {
@@ -575,10 +491,9 @@ struct CameraController::Impl : public ICaptureEventHandler
         const bool wasCapturing = capturing || acquisitionStarted || streamGrabbing || callbackRegistered;
         QString firstError;
 
-        // 先阻止新的阻塞取帧/软件触发，再唤醒已经等待的自动对焦线程。
-        // 随后的命令锁会等待正在执行的 TriggerSoftware 返回，才发送 AcquisitionStop。
+        // 先阻止新的软件触发；命令锁会等待正在执行的 TriggerSoftware 返回，
+        // 再发送 AcquisitionStop。
         captureCommandsEnabled.store(false, std::memory_order_release);
-        cancelSoftwareFrameRequest(QStringLiteral("相机采集已停止，阻塞取帧已取消。"));
         setCallbacksAccepted(false);
 
         if (acquisitionStarted && !featureControl.IsNull()) {
@@ -626,9 +541,6 @@ struct CameraController::Impl : public ICaptureEventHandler
         const bool callbackSafe = !streamGrabbing || !callbackRegistered;
         if (callbackSafe) {
             waitForActiveCallbacks();
-            // 在途回调全部退出后，旧测量触发不可能再产生可见帧；避免下次启动时
-            // 错把第一张普通图当成需要跳过存图的旧测量帧。
-            clearSoftwareFrameSaveSuppression();
         }
         capturing = streamGrabbing;
 
@@ -793,11 +705,6 @@ struct CameraController::Impl : public ICaptureEventHandler
             setError(errorMessage, QStringLiteral("请先开始采集，再发送软件触发。"));
             return false;
         }
-        if (softwareFrameWaiterCount.load(std::memory_order_acquire) != 0) {
-            setError(errorMessage, QStringLiteral("自动对焦正在等待软件触发帧，不能重复触发同一相机。"));
-            return false;
-        }
-
         try {
             if (!featureControl->IsImplemented("TriggerSoftware")
                 || !featureControl->IsWritable("TriggerSoftware")) {
@@ -812,143 +719,6 @@ struct CameraController::Impl : public ICaptureEventHandler
             setError(errorMessage, QStringLiteral("软件触发失败：%1").arg(standardError(error)));
         }
         return false;
-    }
-
-    bool captureSoftwareFrame(QImage *outputImage, int timeoutMs, QString *errorMessage)
-    {
-        if (!outputImage) {
-            setError(errorMessage, QStringLiteral("阻塞取帧的输出图像指针不能为空。"));
-            return false;
-        }
-        *outputImage = QImage();
-
-        if (timeoutMs <= 0) {
-            setError(errorMessage, QStringLiteral("阻塞取帧超时时间必须大于 0 毫秒。"));
-            return false;
-        }
-
-        // 本函数会等待 Galaxy SDK 回调线程通知，严禁在 GUI 主线程调用。
-        QCoreApplication *application = QCoreApplication::instance();
-        if (application && QThread::currentThread() == application->thread()) {
-            setError(errorMessage, QStringLiteral("阻塞取帧不能在 GUI 主线程调用。"));
-            return false;
-        }
-
-        {
-            std::lock_guard<std::mutex> frameLock(softwareFrameMutex);
-            if (softwareFrameRequestActive
-                || softwareFrameWaiterCount.load(std::memory_order_acquire) != 0) {
-                setError(errorMessage, QStringLiteral("同一相机已有一个阻塞取帧请求。"));
-                return false;
-            }
-
-            softwareFrameRequestActive = true;
-            softwareFrameRequestArmed = false;
-            softwareFrameReady = false;
-            softwareFrameInterrupted = false;
-            softwareFrameBaseline = 0;
-            softwareFrameImage = QImage();
-            softwareFrameFailure.clear();
-            softwareFrameWaiterCount.fetch_add(1, std::memory_order_release);
-        }
-
-        QString triggerError;
-        bool triggerSent = false;
-        {
-            // 与普通 softwareTrigger() 和 stopCapture() 串行，避免停采过程中发出新触发。
-            std::lock_guard<std::mutex> triggerLock(softwareTriggerMutex);
-            if (!captureCommandsEnabled.load(std::memory_order_acquire)
-                || featureControl.IsNull()) {
-                triggerError = QStringLiteral("相机当前没有处于可触发的采集状态。");
-            } else {
-                try {
-                    if (!featureControl->IsImplemented("TriggerMode")
-                        || !featureControl->IsReadable("TriggerMode")
-                        || fromGxString(featureControl->GetEnumFeature("TriggerMode")->GetValue())
-                               .compare(QStringLiteral("On"), Qt::CaseInsensitive) != 0) {
-                        triggerError = QStringLiteral("相机必须处于 TriggerMode=On 状态。");
-                    } else if (!featureControl->IsImplemented("TriggerSource")
-                               || !featureControl->IsReadable("TriggerSource")
-                               || fromGxString(featureControl->GetEnumFeature("TriggerSource")->GetValue())
-                                      .compare(QStringLiteral("Software"), Qt::CaseInsensitive) != 0) {
-                        triggerError = QStringLiteral("相机必须处于 TriggerSource=Software 状态。");
-                    } else if (!featureControl->IsImplemented("TriggerSoftware")
-                               || !featureControl->IsWritable("TriggerSoftware")) {
-                        triggerError = QStringLiteral("当前相机或当前触发设置不支持软件触发。");
-                    } else {
-                        // 只接受严格晚于这一基线的 SDK 回调帧。先布防再执行命令，
-                        // 可避免极快设备在 Execute() 返回前就完成回调时丢失通知。
-                        {
-                            std::lock_guard<std::mutex> frameLock(softwareFrameMutex);
-                            softwareFrameBaseline =
-                                softwareFrameSequence.load(std::memory_order_acquire);
-                            softwareFrameSaveSuppressionBaseline = softwareFrameBaseline;
-                            softwareFrameSaveSuppressionArmed.store(
-                                true, std::memory_order_release);
-                            softwareFrameRequestArmed = true;
-                        }
-                        featureControl->GetCommandFeature("TriggerSoftware")->Execute();
-                        triggerSent = true;
-                    }
-                } catch (const CGalaxyException &error) {
-                    triggerError = QStringLiteral("软件触发失败：%1").arg(galaxyError(error));
-                } catch (const std::exception &error) {
-                    triggerError = QStringLiteral("软件触发失败：%1").arg(standardError(error));
-                }
-            }
-        }
-
-        if (!triggerSent) {
-            std::lock_guard<std::mutex> frameLock(softwareFrameMutex);
-            // Execute() 没有成功返回时不应影响后续普通帧的存图。若回调已经先到，
-            // 它会自行消费 suppression 标志，此处重复清理也是安全的。
-            softwareFrameSaveSuppressionArmed.store(false, std::memory_order_release);
-            softwareFrameSaveSuppressionBaseline = 0;
-            const QString failure = softwareFrameInterrupted && !softwareFrameFailure.isEmpty()
-                ? softwareFrameFailure
-                : triggerError;
-            resetSoftwareFrameRequestLocked();
-            setError(errorMessage,
-                     failure.isEmpty() ? QStringLiteral("软件触发失败。") : failure);
-            return false;
-        }
-
-        std::unique_lock<std::mutex> frameLock(softwareFrameMutex);
-        const bool completed = softwareFrameCondition.wait_for(
-            frameLock,
-            std::chrono::milliseconds(timeoutMs),
-            [this]() { return softwareFrameReady || softwareFrameInterrupted; });
-
-        if (!completed) {
-            resetSoftwareFrameRequestLocked();
-            frameLock.unlock();
-            setError(errorMessage,
-                     QStringLiteral("等待软件触发帧超时（%1 毫秒）。").arg(timeoutMs));
-            return false;
-        }
-
-        if (softwareFrameInterrupted) {
-            const QString failure = softwareFrameFailure;
-            resetSoftwareFrameRequestLocked();
-            frameLock.unlock();
-            setError(errorMessage,
-                     failure.isEmpty() ? QStringLiteral("等待软件触发帧已取消。") : failure);
-            return false;
-        }
-
-        if (!softwareFrameReady || softwareFrameImage.isNull()) {
-            resetSoftwareFrameRequestLocked();
-            frameLock.unlock();
-            setError(errorMessage, QStringLiteral("软件触发帧为空。"));
-            return false;
-        }
-
-        // copy() 让调用者拿到与 SDK 缓冲区及控制器内部缓存都独立的像素内存。
-        const QImage result = softwareFrameImage.copy();
-        resetSoftwareFrameRequestLocked();
-        frameLock.unlock();
-        *outputImage = result;
-        return true;
     }
 
     QImage copyFrameImage(CImageDataPointer &frame)
@@ -993,26 +763,9 @@ struct CameraController::Impl : public ICaptureEventHandler
 
         try {
             if (frame.IsNull() || frame->GetStatus() != GX_FRAME_STATUS_SUCCESS) {
-                failPendingSoftwareFrameRequest(
-                    QStringLiteral("软件触发返回了无效帧。"));
                 return;
             }
 
-            const quint64 softwareFrameNumber =
-                softwareFrameSequence.fetch_add(1, std::memory_order_acq_rel) + 1;
-            const bool hasSoftwareFrameWaiter =
-                softwareFrameWaiterCount.load(std::memory_order_acquire) != 0;
-            bool suppressSoftwareFrameSave = false;
-            if (softwareFrameSaveSuppressionArmed.load(std::memory_order_acquire)) {
-                std::lock_guard<std::mutex> frameLock(softwareFrameMutex);
-                if (softwareFrameSaveSuppressionArmed.load(std::memory_order_relaxed)
-                    && softwareFrameNumber > softwareFrameSaveSuppressionBaseline) {
-                    softwareFrameSaveSuppressionArmed.store(
-                        false, std::memory_order_release);
-                    softwareFrameSaveSuppressionBaseline = 0;
-                    suppressSoftwareFrameSave = true;
-                }
-            }
             const bool shouldSave = saving.load();
             const std::int64_t nowMilliseconds =
                 std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1020,58 +773,32 @@ struct CameraController::Impl : public ICaptureEventHandler
                     .count();
             const std::int64_t lastPreview = lastPreviewMilliseconds.load();
             const bool shouldPreview = lastPreview == 0 || nowMilliseconds - lastPreview >= 33;
-            if (!shouldSave && !shouldPreview && !hasSoftwareFrameWaiter) {
+            if (!shouldSave && !shouldPreview) {
                 return;
             }
 
             const QImage image = copyFrameImage(frame);
             if (image.isNull()) {
-                failPendingSoftwareFrameRequest(
-                    QStringLiteral("软件触发帧转换为 QImage 失败。"));
                 return;
             }
 
             const quint64 frameId = static_cast<quint64>(frame->GetFrameID());
             const quint64 timestamp = static_cast<quint64>(frame->GetTimeStamp());
 
-            bool isSoftwareMeasurementFrame = false;
-            if (hasSoftwareFrameWaiter) {
-                {
-                    std::lock_guard<std::mutex> frameLock(softwareFrameMutex);
-                    if (softwareFrameRequestActive
-                        && softwareFrameRequestArmed
-                        && !softwareFrameReady
-                        && !softwareFrameInterrupted
-                        && softwareFrameNumber > softwareFrameBaseline) {
-                        // copyFrameImage() 已经脱离 SDK Buffer；这里保留该自有 QImage，
-                        // 返回给调用者时还会再 copy() 一次，与内部缓存也完全分离。
-                        softwareFrameImage = image;
-                        softwareFrameReady = true;
-                        isSoftwareMeasurementFrame = true;
-                    }
-                }
-                if (isSoftwareMeasurementFrame) {
-                    softwareFrameCondition.notify_one();
-                }
-            }
-
             if (shouldPreview) {
                 lastPreviewMilliseconds.store(nowMilliseconds);
                 emit q->frameReady(image, frameId, timestamp);
             }
-            // 自动对焦评价帧只走内存返回路径，不进入正常的后台存图队列。
-            if (shouldSave && !isSoftwareMeasurementFrame && !suppressSoftwareFrameSave) {
+            if (shouldSave) {
                 enqueueSave(image, frameId);
             }
         } catch (const CGalaxyException &error) {
             const QString message =
                 QStringLiteral("处理相机回调帧失败：%1").arg(galaxyError(error));
-            failPendingSoftwareFrameRequest(message);
             emit q->errorOccurred(message);
         } catch (const std::exception &error) {
             const QString message =
                 QStringLiteral("处理相机回调帧失败：%1").arg(standardError(error));
-            failPendingSoftwareFrameRequest(message);
             emit q->errorOccurred(message);
         }
     }
@@ -1220,11 +947,7 @@ struct CameraController::Impl : public ICaptureEventHandler
 
     bool shutdownForDestruction()
     {
-        const bool closed = closeDevice();
-        // closeDevice()/stopCapture() 已先唤醒等待线程；销毁 Impl 前还要等它们
-        // 真正退出 captureSoftwareFrame()，避免释放其正在访问的条件变量和缓存。
-        waitForSoftwareFrameWaiters();
-        return closed;
+        return closeDevice();
     }
 
     void detachForProcessLifetime()
@@ -1233,7 +956,6 @@ struct CameraController::Impl : public ICaptureEventHandler
         // 不能销毁仍被 SDK 持有的回调对象。停止所有业务处理并把 Impl
         // 留到进程退出，代价是只在该故障路径上有意保留 SDK 资源。
         captureCommandsEnabled.store(false, std::memory_order_release);
-        cancelSoftwareFrameRequest(QStringLiteral("相机正在异常关闭，阻塞取帧已取消。"));
         setCallbacksAccepted(false);
         setSaveEnabled(false);
         stopSaveThread();
@@ -1284,13 +1006,6 @@ void CameraController::stopCapture()
 bool CameraController::softwareTrigger(QString *errorMessage)
 {
     return impl_->softwareTrigger(errorMessage);
-}
-
-bool CameraController::captureSoftwareFrame(QImage *image,
-                                            int timeoutMs,
-                                            QString *errorMessage)
-{
-    return impl_->captureSoftwareFrame(image, timeoutMs, errorMessage);
 }
 
 bool CameraController::isOpen() const

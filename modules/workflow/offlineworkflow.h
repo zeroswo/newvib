@@ -125,7 +125,7 @@ private:
         const OfflineImagePair& pair,
         int frameIndex,
         const StereoMatchContext& stereoContext,
-        const MatchedFrame* previousSuccessfulFrame,
+        const MatchedFrame* temporalReferenceFrame,
         MatchedFrame* outputFrame);
     WorkflowResult runReconstructionFromMatchedFrames();
     void clearDetectionResults();

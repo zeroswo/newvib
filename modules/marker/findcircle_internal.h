@@ -12,8 +12,8 @@ namespace findcircle_internal {
 
 // 内部调用顺序：
 // findcircle.cu/CUDA 边缘链导出
-//   -> findcircle_arc.cpp/方向分类、碎弧重连、UNKNOWN 过滤
-//   -> findcircle_fit.cpp/全周检查、椭圆拟合、同心配对与 marker 输出。
+//   -> findcircle_arc.cpp/方向分类 -> findcircle.cu/GPU 重连 -> CPU 导出、UNKNOWN 过滤
+//   -> findcircle_fit.cpp/重心极角预筛、椭圆拟合、同心配对与 marker 输出。
 // 本头文件只放跨编译单元共享的运行选项、计时结果和内部函数声明，
 // 不作为仓库外调用接口。
 using FindCircleClock = std::chrono::steady_clock;
@@ -77,6 +77,27 @@ struct ArcProcessingStats {
     double flattenMs = 0.0;
     int filteredUnknownCount = 0;
 };
+
+// GPU 弧段重连输入。点按弧连续存储；direction 使用 ArcDirection。
+// 已闭合弧原样保留，不参与其他弧的 pre/next 候选。
+struct GpuArcDescriptor {
+    int begin = 0;
+    int count = 0;
+    ArcDirection direction = ArcDirection::Unknown;
+    bool closed = false;
+};
+
+struct GpuArcLinks {
+    std::vector<int> previous;
+    std::vector<int> next;
+    std::vector<double> nextScore;
+};
+
+// Kasa 拟合 + 逐弧几何 RMS 评分，GPU 双向选优、互反和 UNKNOWN 冲突处理。
+// 返回的边互反且每个端点至多一条；CUDA/输入错误抛出异常，不返回半成品。
+// 参数集中在 findcircle.cu 文件头部的“弧段 GPU 重连参数”。
+GpuArcLinks reconnectArcsGpu(const std::vector<cv::Point2d>& points,
+                            const std::vector<GpuArcDescriptor>& arcs);
 
 ArcProcessingStats processArcContours(
     double* xpos,

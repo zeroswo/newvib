@@ -3,7 +3,7 @@
 // 本文件负责已知方向轮廓的几何验收和公开 marker 输出。
 // 完整流程：
 //   1. 防御性拒绝 UNKNOWN；
-//   2. 检查累计转角是否覆盖约一整周且方向一致；
+//   2. 以点集算术重心为极点，检查相邻极角跨度和累计圆周覆盖角；
 //   3. 最小二乘拟合椭圆并用残差、MAD 和内点比例过滤；
 //   4. 在相反方向候选中寻找合法内外圈并做互斥同心配对；
 //   5. 输出三种 marker 类型，同时携带支撑轮廓最终闭合状态。
@@ -26,51 +26,30 @@ constexpr double kDegreesToRadians = kPi / 180.0;
 constexpr double kRadiansToDegrees = 180.0 / kPi;
 
 // ============================================================================
-// 全周、椭圆质量和同心配对参数。三组过滤按本文件顶部流程依次生效。
+// 极角覆盖、椭圆质量和同心配对参数。三组过滤按本文件顶部流程依次生效。
 // ============================================================================
 
-// ---- E. 拼接后全周转角过滤参数 ---------------------------------------------
-struct FullTurnConstraintConfig {
-    // 估计内部轮廓点有向切线时，向前、向后最多跨越的点数。
-    // 内部点使用 P[i+w]-P[i-w]，闭环使用周期索引；开放弧首末点改用
-    // 最近有效线段，避免窗口弦把端点切线移向弧内并系统性少算覆盖角。
-    // 调大更抗像素级抖动，但会削弱内部局部性；有效范围：>=1。
-    int tangentWindowPoints;
+// ---- E. 拼接后极角覆盖过滤参数 ---------------------------------------------
+struct PolarCoverageConfig {
+    // 以点集算术重心为极点，相邻轮廓点允许的最大极角跨度。
+    // 当前为 30°；调小更严格地拒绝大缺口，调大允许更宽的断边。范围：(0,pi]。
+    double maxAdjacentPolarSpanRadians;
 
-    // 计算全周转角所需的最少有效切线数。
-    // 调大可拒绝由少量有效点造成的不可靠绕数，调小允许更短轮廓；>=3。
-    int minValidTangents;
-
-    // 有效切线数/原始轮廓点数的最低比例。
-    // 调大可更严格地拒绝重复点和退化段，调小会容忍更多无效局部；范围：(0,1]。
-    double minValidTangentRatio;
-
-    // 相邻平滑切线允许的最大单步转角，单位为弧度；当前为 90°。
-    // 它用于拒绝折返或严重乱序，不是全周覆盖容差；范围：(0,pi]。
-    double maxAdjacentTurnRadians;
-
-    // 累计转角相对目标 +2pi/-2pi 的最大误差，单位为弧度；当前为 90°。
-    // 调小要求轮廓更接近完整一周，调大允许更大的首尾缺口；范围：(0,pi)。
-    double maxTotalTurnErrorRadians;
+    // 相邻极角带符号最短差的累计绝对值必须严格大于本值。
+    // 当前为 220°；调大要求覆盖更接近整周，调小会允许更短圆弧。范围：(0,2pi]。
+    double minAccumulatedPolarAngleRadians;
 };
 
-constexpr FullTurnConstraintConfig kFullTurnConstraint = {
-    3,                              // tangentWindowPoints
-    12,                             // minValidTangents
-    0.90,                           // minValidTangentRatio
-    90.0 * kDegreesToRadians,       // maxAdjacentTurnRadians
-    90.0 * kDegreesToRadians        // maxTotalTurnErrorRadians
+constexpr PolarCoverageConfig kPolarCoverageConfig = {
+    30.0 * kDegreesToRadians,       // maxAdjacentPolarSpanRadians
+    220.0 * kDegreesToRadians       // minAccumulatedPolarAngleRadians
 };
 static_assert(
-    kFullTurnConstraint.tangentWindowPoints >= 1 &&
-        kFullTurnConstraint.minValidTangents >= 3 &&
-        kFullTurnConstraint.minValidTangentRatio > 0.0 &&
-        kFullTurnConstraint.minValidTangentRatio <= 1.0 &&
-        kFullTurnConstraint.maxAdjacentTurnRadians > 0.0 &&
-        kFullTurnConstraint.maxAdjacentTurnRadians <= kPi &&
-        kFullTurnConstraint.maxTotalTurnErrorRadians > 0.0 &&
-        kFullTurnConstraint.maxTotalTurnErrorRadians < kPi,
-    "Full-turn constraint parameters are outside their valid ranges.");
+    kPolarCoverageConfig.maxAdjacentPolarSpanRadians > 0.0 &&
+        kPolarCoverageConfig.maxAdjacentPolarSpanRadians <= kPi &&
+        kPolarCoverageConfig.minAccumulatedPolarAngleRadians > 0.0 &&
+        kPolarCoverageConfig.minAccumulatedPolarAngleRadians <= 2.0 * kPi,
+    "Polar coverage parameters are outside their valid ranges.");
 
 // ---- F. 单椭圆拟合与质量过滤参数 -------------------------------------------
 struct FitEllipseFilterConfig {
@@ -123,8 +102,8 @@ struct FitEllipseFilterConfig {
 
 constexpr FitEllipseFilterConfig kFitEllipseFilter = {
     20,      // minPoints
-    15.0,    // minSemiAxis
-    250.0,   // maxSemiAxis
+    10.0,    // minSemiAxis
+    300.0,   // maxSemiAxis
     1.5,     // maxAspectRatio
     1.0,     // residualThresholdFloor
     3.0,     // residualThresholdCeiling
@@ -186,8 +165,8 @@ struct ConcentricPairConfig {
 
 constexpr ConcentricPairConfig kConcentricPairConfig = {
     2.0,   // minCenterDistanceThreshold
-    0.05,  // centerDistanceToMinorAxis
-    0.10,  // maxAspectRatioRelativeError
+    0.1,  // centerDistanceToMinorAxis
+    0.2,  // maxAspectRatioRelativeError
     0.10,  // residualWeightFloor
     1.0,   // centerCostWeight；保持原中心项等权
     1.0    // aspectCostWeight；保持原轴比项等权
@@ -257,46 +236,24 @@ const char* arcDirectionNameForLog(ArcDirection direction)
     }
 }
 
-struct FullTurnStats {
+struct PolarCoverageStats {
     int originalPointCount = 0;
     int uniquePointCount = 0;
-    int validTangentCount = 0;
-    int validAngleCount = 0;
-    double validTangentRatio = 0.0;
-    double totalTurnRadians = 0.0;
-    double targetTurnRadians = 0.0;
-    double errorRadians = std::numeric_limits<double>::infinity();
-    double maxAdjacentTurnRadians = 0.0;
+    int evaluatedSpanCount = 0;
+    cv::Point2d arithmeticCentroid;
+    double accumulatedPolarAngleRadians = 0.0;
+    double maxAdjacentPolarSpanRadians = 0.0;
     ArcDirection measuredDirection = ArcDirection::Unknown;
-    bool enoughValidTangents = false;
-    bool adjacentTurnsValid = false;
+    bool geometryValid = false;
+    bool adjacentSpansValid = false;
+    bool directionConsistent = false;
     bool finiteResult = false;
     bool passes = false;
 };
 
-double cross2d(const cv::Point2d& first, const cv::Point2d& second)
-{
-    return first.x * second.y - first.y * second.x;
-}
-
 double vectorNorm(const cv::Point2d& value)
 {
     return std::sqrt(value.x * value.x + value.y * value.y);
-}
-
-cv::Point2d normalizedVector(const cv::Point2d& value)
-{
-    const double length = vectorNorm(value);
-    if (length <= kNumericalTolerance.genericZeroEpsilon ||
-        !std::isfinite(length)) {
-        return cv::Point2d(0.0, 0.0);
-    }
-    return value * (1.0 / length);
-}
-
-double clampUnit(double value)
-{
-    return std::max(-1.0, std::min(1.0, value));
 }
 
 bool pointsCoincide(const cv::Point2d& first, const cv::Point2d& second)
@@ -305,14 +262,15 @@ bool pointsCoincide(const cv::Point2d& first, const cv::Point2d& second)
            kNumericalTolerance.coincidentPointDistancePixels;
 }
 
-FullTurnStats calculateFullTurnStats(const double* xpos,
-                                     const double* ypos,
-                                     int begin,
-                                     int end,
-                                     bool closed,
-                                     ArcDirection expectedDirection)
+PolarCoverageStats calculatePolarCoverageStats(
+    const double* xpos,
+    const double* ypos,
+    int begin,
+    int end,
+    bool closed,
+    ArcDirection expectedDirection)
 {
-    FullTurnStats stats;
+    PolarCoverageStats stats;
     stats.originalPointCount = std::max(0, end - begin);
     if (xpos == nullptr || ypos == nullptr || begin < 0 || end <= begin) {
         return stats;
@@ -323,6 +281,9 @@ FullTurnStats calculateFullTurnStats(const double* xpos,
     points.reserve(stats.originalPointCount);
     for (int pointIndex = begin; pointIndex < end; ++pointIndex) {
         const cv::Point2d point(xpos[pointIndex], ypos[pointIndex]);
+        if (!std::isfinite(point.x) || !std::isfinite(point.y)) {
+            return stats;
+        }
         if (points.empty() || !pointsCoincide(points.back(), point)) {
             points.push_back(point);
         }
@@ -336,115 +297,77 @@ FullTurnStats calculateFullTurnStats(const double* xpos,
         return stats;
     }
 
-    const int maxWindow = std::max(1, (stats.uniquePointCount - 1) / 2);
-    const int window = std::min(
-        kFullTurnConstraint.tangentWindowPoints, maxWindow);
-    std::vector<cv::Point2d> validTangents;
-    validTangents.reserve(points.size());
-    for (int pointIndex = 0;
-         pointIndex < stats.uniquePointCount;
-         ++pointIndex) {
-        cv::Point2d tangent;
-        if (!closed && pointIndex == 0) {
-            tangent = normalizedVector(points[1] - points[0]);
-        } else if (!closed &&
-                   pointIndex == stats.uniquePointCount - 1) {
-            tangent = normalizedVector(
-                points[stats.uniquePointCount - 1] -
-                points[stats.uniquePointCount - 2]);
-        } else {
-            const int previous = closed
-                                     ? (pointIndex - window +
-                                        stats.uniquePointCount) %
-                                           stats.uniquePointCount
-                                     : std::max(0, pointIndex - window);
-            const int next = closed
-                                 ? (pointIndex + window) %
-                                       stats.uniquePointCount
-                                 : std::min(stats.uniquePointCount - 1,
-                                            pointIndex + window);
-            tangent =
-                normalizedVector(points[next] - points[previous]);
-        }
-        if (vectorNorm(tangent) >
-            kNumericalTolerance.genericZeroEpsilon) {
-            validTangents.push_back(tangent);
-        }
+    cv::Point2d centroid(0.0, 0.0);
+    for (const cv::Point2d& point : points) {
+        centroid += point;
     }
-
-    stats.validTangentCount = static_cast<int>(validTangents.size());
-    stats.validTangentRatio =
-        static_cast<double>(stats.validTangentCount) /
-        static_cast<double>(stats.originalPointCount);
-    stats.enoughValidTangents =
-        stats.validTangentCount >= kFullTurnConstraint.minValidTangents &&
-        stats.validTangentRatio >=
-            kFullTurnConstraint.minValidTangentRatio;
-    if (!stats.enoughValidTangents) {
+    centroid *= 1.0 / static_cast<double>(points.size());
+    if (!std::isfinite(centroid.x) || !std::isfinite(centroid.y)) {
         return stats;
     }
+    stats.arithmeticCentroid = centroid;
 
-    const int angleCount = closed
-                               ? stats.validTangentCount
-                               : stats.validTangentCount - 1;
-    bool adjacentTurnsValid = angleCount > 0;
-    for (int angleIndex = 0; angleIndex < angleCount; ++angleIndex) {
-        const int nextIndex = (angleIndex + 1) %
-                              stats.validTangentCount;
-        const cv::Point2d& first = validTangents[angleIndex];
-        const cv::Point2d& second = validTangents[nextIndex];
-        const double angle = std::atan2(
-            cross2d(first, second), clampUnit(first.dot(second)));
+    std::vector<double> polarAngles;
+    polarAngles.reserve(points.size());
+    for (const cv::Point2d& point : points) {
+        const cv::Point2d radial = point - centroid;
+        const double radius = vectorNorm(radial);
+        if (!std::isfinite(radius) ||
+            radius <= kNumericalTolerance.genericZeroEpsilon) {
+            return stats;
+        }
+        const double angle = std::atan2(radial.y, radial.x);
         if (!std::isfinite(angle)) {
-            adjacentTurnsValid = false;
-            break;
+            return stats;
         }
-        stats.totalTurnRadians += angle;
-        stats.maxAdjacentTurnRadians =
-            std::max(stats.maxAdjacentTurnRadians, std::abs(angle));
-        ++stats.validAngleCount;
-        if (std::abs(angle) >
-            kFullTurnConstraint.maxAdjacentTurnRadians) {
-            adjacentTurnsValid = false;
-        }
-    }
-    stats.adjacentTurnsValid = adjacentTurnsValid;
-    if (!stats.adjacentTurnsValid ||
-        !std::isfinite(stats.totalTurnRadians)) {
-        return stats;
+        polarAngles.push_back(angle);
     }
 
-    if (stats.totalTurnRadians >
+    const int spanCount = closed
+                              ? stats.uniquePointCount
+                              : stats.uniquePointCount - 1;
+    stats.geometryValid = spanCount > 0;
+    stats.adjacentSpansValid = stats.geometryValid;
+    for (int spanIndex = 0; spanIndex < spanCount; ++spanIndex) {
+        const int nextIndex = (spanIndex + 1) % stats.uniquePointCount;
+        const double rawDifference =
+            polarAngles[nextIndex] - polarAngles[spanIndex];
+        const double span = std::atan2(std::sin(rawDifference),
+                                       std::cos(rawDifference));
+        if (!std::isfinite(span)) {
+            stats.geometryValid = false;
+            stats.adjacentSpansValid = false;
+            return stats;
+        }
+        stats.accumulatedPolarAngleRadians += span;
+        stats.maxAdjacentPolarSpanRadians = std::max(
+            stats.maxAdjacentPolarSpanRadians, std::abs(span));
+        ++stats.evaluatedSpanCount;
+        if (std::abs(span) -
+                kPolarCoverageConfig.maxAdjacentPolarSpanRadians >
+            kNumericalTolerance.genericZeroEpsilon) {
+            stats.adjacentSpansValid = false;
+        }
+    }
+
+    if (stats.accumulatedPolarAngleRadians >
         kNumericalTolerance.genericZeroEpsilon) {
         stats.measuredDirection = ArcDirection::Clockwise;
-    } else if (stats.totalTurnRadians <
+    } else if (stats.accumulatedPolarAngleRadians <
                -kNumericalTolerance.genericZeroEpsilon) {
         stats.measuredDirection = ArcDirection::CounterClockwise;
     }
-
-    const double clockwiseTarget = 2.0 * kPi;
-    const double counterClockwiseTarget = -2.0 * kPi;
-    if (expectedDirection == ArcDirection::Clockwise) {
-        stats.targetTurnRadians = clockwiseTarget;
-    } else if (expectedDirection == ArcDirection::CounterClockwise) {
-        stats.targetTurnRadians = counterClockwiseTarget;
-    } else {
-        // UNKNOWN 只选择更近的目标来检查完整度，不会因此晋升为 known，
-        // 因而也不会获得发起重连或进入反向同心配对的资格。
-        stats.targetTurnRadians =
-            std::abs(stats.totalTurnRadians - clockwiseTarget) <=
-                    std::abs(stats.totalTurnRadians -
-                             counterClockwiseTarget)
-                ? clockwiseTarget
-                : counterClockwiseTarget;
-    }
-    stats.errorRadians =
-        std::abs(stats.totalTurnRadians - stats.targetTurnRadians);
-    stats.finiteResult = std::isfinite(stats.errorRadians);
+    stats.directionConsistent =
+        expectedDirection == ArcDirection::Unknown ||
+        stats.measuredDirection == expectedDirection;
+    stats.finiteResult =
+        std::isfinite(stats.accumulatedPolarAngleRadians) &&
+        std::isfinite(stats.maxAdjacentPolarSpanRadians);
     stats.passes =
-        stats.finiteResult &&
-        stats.errorRadians <=
-            kFullTurnConstraint.maxTotalTurnErrorRadians;
+        stats.geometryValid && stats.finiteResult &&
+        stats.adjacentSpansValid && stats.directionConsistent &&
+        std::abs(stats.accumulatedPolarAngleRadians) >
+            kPolarCoverageConfig.minAccumulatedPolarAngleRadians;
     return stats;
 }
 
@@ -452,7 +375,7 @@ struct EllipseCandidate {
     int contourIndex;
     int numPoints;
     // direction retains the arc classifier result used by concentric pairing.
-    // singleMarkerType is the final public type after full-turn verification.
+    // singleMarkerType is the final public type after polar-coverage verification.
     ArcDirection direction;
     EllipseMarkerType singleMarkerType;
     // CUDA 拓扑、自闭合和重连之后的最终闭合状态。
@@ -562,8 +485,8 @@ int fitellipseImpl(double* xpos,
     int frame_id = debug_frame_id++;
     int rejectedContours = 0;
     int unknownDirectionRejectedContours = 0;
-    int fullTurnPassedContours = 0;
-    int fullTurnRejectedContours = 0;
+    int polarCoveragePassedContours = 0;
+    int polarCoverageRejectedContours = 0;
     const auto emitFitTiming =
         [&](double debugWriteMs, bool debugImageSaved) {
             std::cout << "[fitellipse_timing]"
@@ -571,8 +494,10 @@ int fitellipseImpl(double* xpos,
                       << " frame=" << frame_id
                       << " debugWriteMs=" << debugWriteMs
                       << " debugSaved=" << (debugImageSaved ? 1 : 0)
-                      << " fullTurnPassed=" << fullTurnPassedContours
-                      << " fullTurnRejected=" << fullTurnRejectedContours
+                      << " polarCoveragePassed="
+                      << polarCoveragePassedContours
+                      << " polarCoverageRejected="
+                      << polarCoverageRejectedContours
                       << " totalMs="
                       << elapsedMilliseconds(fitTotalStart,
                                              FindCircleClock::now())
@@ -707,8 +632,8 @@ int fitellipseImpl(double* xpos,
         }
 
         // 3.2 在最小二乘之前检查轮廓是否实际完成约一整周。
-        // 开放弧绝不人工添加 tail->head 或末切线->首切线；否则普通残弧
-        // 会因人为闭合而错误得到 +/-2pi。只有已标记闭环才使用周期切线。
+        // 开放弧绝不人工添加 tail->head 的极角跨度；只有已标记闭环才检查
+        // 最后一点到第一点。算术重心与两个极角门限都在拟合之前计算。
         const ArcDirection expectedDirection =
             curve_directions != nullptr
                 ? curve_directions[i]
@@ -728,23 +653,20 @@ int fitellipseImpl(double* xpos,
         }
         const bool closed =
             curve_closed != nullptr && curve_closed[i];
-        const FullTurnStats fullTurn = calculateFullTurnStats(
-            xpos, ypos, curve_limits[i], curve_limits[i + 1],
-            closed, expectedDirection);
-        if (!fullTurn.passes) {
-            ++fullTurnRejectedContours;
+        const PolarCoverageStats polarCoverage =
+            calculatePolarCoverageStats(
+                xpos, ypos, curve_limits[i], curve_limits[i + 1],
+                closed, expectedDirection);
+        if (!polarCoverage.passes) {
+            ++polarCoverageRejectedContours;
             const char* reason =
-                !fullTurn.enoughValidTangents
-                    ? "FULL_TURN_DEGENERATE"
-                : !fullTurn.adjacentTurnsValid
-                    ? "FULL_TURN_LOCAL_JUMP"
-                : expectedDirection != ArcDirection::Unknown &&
-                          fullTurn.measuredDirection !=
-                              ArcDirection::Unknown &&
-                          fullTurn.measuredDirection !=
-                              expectedDirection
-                    ? "FULL_TURN_DIRECTION"
-                    : "FULL_TURN_COVERAGE";
+                !polarCoverage.geometryValid
+                    ? "POLAR_COVERAGE_DEGENERATE"
+                : !polarCoverage.adjacentSpansValid
+                    ? "POLAR_COVERAGE_LOCAL_SPAN"
+                : !polarCoverage.directionConsistent
+                    ? "POLAR_COVERAGE_DIRECTION"
+                    : "POLAR_COVERAGE_TOTAL";
             detailLog << "[fitellipse] frame=" << frame_id
                       << " contour=" << i
                       << " points=" << numPoints
@@ -752,45 +674,66 @@ int fitellipseImpl(double* xpos,
                       << " direction="
                       << arcDirectionNameForLog(expectedDirection)
                       << " measuredDirection="
-                      << arcDirectionNameForLog(fullTurn.measuredDirection)
-                      << " totalTurnDeg="
-                      << fullTurn.totalTurnRadians * kRadiansToDegrees
-                      << " targetTurnDeg="
-                      << fullTurn.targetTurnRadians * kRadiansToDegrees
-                      << " errorDeg="
-                      << fullTurn.errorRadians * kRadiansToDegrees
-                      << " validTangents="
-                      << fullTurn.validTangentCount
-                      << " validRatio="
-                      << fullTurn.validTangentRatio
-                      << " maxStepDeg="
-                      << fullTurn.maxAdjacentTurnRadians *
+                      << arcDirectionNameForLog(
+                             polarCoverage.measuredDirection)
+                      << " centroidX="
+                      << polarCoverage.arithmeticCentroid.x
+                      << " centroidY="
+                      << polarCoverage.arithmeticCentroid.y
+                      << " accumulatedPolarDeg="
+                      << polarCoverage.accumulatedPolarAngleRadians *
+                             kRadiansToDegrees
+                      << " absoluteAccumulatedPolarDeg="
+                      << std::abs(
+                             polarCoverage.accumulatedPolarAngleRadians) *
+                             kRadiansToDegrees
+                      << " minAccumulatedPolarDeg="
+                      << kPolarCoverageConfig.
+                             minAccumulatedPolarAngleRadians *
+                             kRadiansToDegrees
+                      << " evaluatedSpans="
+                      << polarCoverage.evaluatedSpanCount
+                      << " maxAdjacentPolarSpanDeg="
+                      << polarCoverage.maxAdjacentPolarSpanRadians *
+                             kRadiansToDegrees
+                      << " maxAllowedPolarSpanDeg="
+                      << kPolarCoverageConfig.
+                             maxAdjacentPolarSpanRadians *
                              kRadiansToDegrees
                       << " result=REJECT reason=" << reason
                       << std::endl;
             rejectedContours++;
             continue;
         }
-        ++fullTurnPassedContours;
-        detailLog << "[fitellipse_full_turn] frame=" << frame_id
+        ++polarCoveragePassedContours;
+        detailLog << "[fitellipse_polar_coverage] frame=" << frame_id
                   << " contour=" << i
                   << " topology=" << (closed ? "CLOSED" : "OPEN")
                   << " direction="
                   << arcDirectionNameForLog(expectedDirection)
                   << " measuredDirection="
-                  << arcDirectionNameForLog(fullTurn.measuredDirection)
-                  << " totalTurnDeg="
-                  << fullTurn.totalTurnRadians * kRadiansToDegrees
-                  << " targetTurnDeg="
-                  << fullTurn.targetTurnRadians * kRadiansToDegrees
-                  << " errorDeg="
-                  << fullTurn.errorRadians * kRadiansToDegrees
-                  << " validTangents="
-                  << fullTurn.validTangentCount
-                  << " validRatio="
-                  << fullTurn.validTangentRatio
-                  << " maxStepDeg="
-                  << fullTurn.maxAdjacentTurnRadians *
+                  << arcDirectionNameForLog(
+                         polarCoverage.measuredDirection)
+                  << " centroidX=" << polarCoverage.arithmeticCentroid.x
+                  << " centroidY=" << polarCoverage.arithmeticCentroid.y
+                  << " accumulatedPolarDeg="
+                  << polarCoverage.accumulatedPolarAngleRadians *
+                         kRadiansToDegrees
+                  << " absoluteAccumulatedPolarDeg="
+                  << std::abs(
+                         polarCoverage.accumulatedPolarAngleRadians) *
+                         kRadiansToDegrees
+                  << " minAccumulatedPolarDeg="
+                  << kPolarCoverageConfig.
+                         minAccumulatedPolarAngleRadians *
+                         kRadiansToDegrees
+                  << " evaluatedSpans="
+                  << polarCoverage.evaluatedSpanCount
+                  << " maxAdjacentPolarSpanDeg="
+                  << polarCoverage.maxAdjacentPolarSpanRadians *
+                         kRadiansToDegrees
+                  << " maxAllowedPolarSpanDeg="
+                  << kPolarCoverageConfig.maxAdjacentPolarSpanRadians *
                          kRadiansToDegrees
                   << " result=PASS" << std::endl;
 
@@ -1355,8 +1298,10 @@ int fitellipseImpl(double* xpos,
               << " rejectedContours=" << rejectedContours
               << " unknownDirectionRejected="
               << unknownDirectionRejectedContours
-              << " fullTurnPassed=" << fullTurnPassedContours
-              << " fullTurnRejected=" << fullTurnRejectedContours
+              << " polarCoveragePassed="
+              << polarCoveragePassedContours
+              << " polarCoverageRejected="
+              << polarCoverageRejectedContours
               << " ellipseCandidates=" << candidates.size()
               << " concentricMarkers=" << concentricCount
               << " clockwiseSingleMarkers=" << clockwiseSingleCount

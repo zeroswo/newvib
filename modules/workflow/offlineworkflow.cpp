@@ -213,7 +213,8 @@ WorkflowResult OfflineWorkflow::detectCurrentPair()
 WorkflowResult OfflineWorkflow::detectAllPairs()
 {
     // 批处理严格按 pairs_ 的自然文件顺序运行：
-    // 每一帧先做 L-R 空间匹配，再把上一成功帧的左图点与当前左图点做时间匹配。
+    // 每一帧先做 L-R 空间匹配；首个成功帧建立固定时序参考，后续所有
+    // 成功帧都直接与该参考帧左点匹配，不因中间某帧局部漏检而丢失参考 ID。
     if (pairs_.isEmpty()) {
         return {false, "没有可检测的图片组，请先选择数据目录。"};
     }
@@ -234,14 +235,14 @@ WorkflowResult OfflineWorkflow::detectAllPairs()
     for (int frameIndex = 0; frameIndex < pairs_.size(); ++frameIndex) {
         currentPairIndex_ = frameIndex;
         MatchedFrame frame;
-        const MatchedFrame* previous = matchedFrames_.isEmpty()
+        const MatchedFrame* temporalReference = matchedFrames_.isEmpty()
             ? nullptr
-            : &matchedFrames_.last();
+            : &matchedFrames_.first();
         const WorkflowResult detection = runMarkerDetectionForPair(
             pairs_[frameIndex],
             frameIndex,
             stereoContext,
-            previous,
+            temporalReference,
             &frame);
         if (!detection.ok) {
             failures.append(QString("第 %1 帧：%2").arg(frameIndex + 1).arg(detection.message));
@@ -261,7 +262,7 @@ WorkflowResult OfflineWorkflow::detectAllPairs()
 
     QString message = QString(
         "批量检测与匹配完成：成功 %1 / %2 帧，得到 %3 个左右点对；"
-        "编号已按时间匹配继承，结果按帧号和编号排序。")
+        "编号已按首个成功帧固定参考继承，结果按帧号和编号排序。")
                           .arg(matchedFrames_.size())
                           .arg(pairs_.size())
                           .arg(rawPairCount);
@@ -602,7 +603,7 @@ WorkflowResult OfflineWorkflow::runMarkerDetectionForPair(
     const OfflineImagePair& pair,
     int frameIndex,
     const StereoMatchContext& stereoContext,
-    const MatchedFrame* previousSuccessfulFrame,
+    const MatchedFrame* temporalReferenceFrame,
     MatchedFrame* outputFrame)
 {
     if (outputFrame == nullptr) {
@@ -614,7 +615,7 @@ WorkflowResult OfflineWorkflow::runMarkerDetectionForPair(
     // 2. 左图使用手选 ROI，右图使用手选 ROI 或模板匹配 ROI；
     // 3. 两侧分别调用 findcircle，得到圆心、三分类和闭合状态；
     // 4. 用 SpatialStereo 模式做一次对称 kNN + Hungarian；
-    // 5. 若存在上一成功帧，再用 Temporal 模式继承 id；
+    // 5. 若已建立首个成功帧参考，再用 Temporal 模式继承该参考中的 id；
     // 6. 保存已配对的左右点和空间匹配产生的三维坐标。
     cv::Mat leftImage = cv::imread(toLocalPath(pair.leftImagePath), cv::IMREAD_GRAYSCALE);
     cv::Mat rightImage = cv::imread(toLocalPath(pair.rightImagePath), cv::IMREAD_GRAYSCALE);
@@ -717,19 +718,21 @@ WorkflowResult OfflineWorkflow::runMarkerDetectionForPair(
     }
 
     int inheritedCount = 0;
-    if (previousSuccessfulFrame != nullptr
-        && !previousSuccessfulFrame->leftPoints.isEmpty()) {
+    if (temporalReferenceFrame != nullptr
+        && !temporalReferenceFrame->leftPoints.isEmpty()) {
         QVector<MarkerPoint2D> currentLeftPoints;
         currentLeftPoints.reserve(static_cast<int>(observations.size()));
         for (const Observation& observation : observations) {
             currentLeftPoints.append(observation.left);
         }
 
-        // 时间模式只比较“上一成功帧左图”和“当前帧左图”。
+        // 时间模式只比较“首个成功帧左图”和“当前帧左图”。固定参考不会因
+        // 中间帧漏掉某个首帧点而删除其身份，因此该点重现时仍可恢复首帧 id。
         // 它仍使用同一套三分类、归一化邻距和邻域夹角，但不使用重投影项，
-        // 也没有速度、方向或帧率假设。
+        // 也没有速度、方向或帧率假设。首帧不存在的新点没有固定参考身份，
+        // 当前实现仍会在每次未匹配时为其分配新的 id。
         const MarkerMatchResult temporal = matchMarkerPoints(
-            toMatchPoints(previousSuccessfulFrame->leftPoints),
+            toMatchPoints(temporalReferenceFrame->leftPoints),
             toMatchPoints(currentLeftPoints),
             MarkerMatchMode::Temporal);
         if (!temporal.ok) {
@@ -737,7 +740,7 @@ WorkflowResult OfflineWorkflow::runMarkerDetectionForPair(
         }
         for (const MarkerMatchPair& pairMatch : temporal.pairs) {
             const int inheritedId =
-                previousSuccessfulFrame->leftPoints[pairMatch.sourceIndex].id;
+                temporalReferenceFrame->leftPoints[pairMatch.sourceIndex].id;
             observations[pairMatch.targetIndex].left.id = inheritedId;
             observations[pairMatch.targetIndex].right.id = inheritedId;
             ++inheritedCount;

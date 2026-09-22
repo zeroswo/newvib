@@ -9,6 +9,7 @@
 #include <memory>
 
 class CameraController;
+class AutoImagingTestWidget;
 class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
@@ -63,6 +64,7 @@ private:
     QString imageFileFilter() const;
 
     std::unique_ptr<CameraController> cameraController_;
+    AutoImagingTestWidget *autoImagingTestWidget_ = nullptr;
     QComboBox *cameraDeviceCombo_ = nullptr;
     QPushButton *scanCameraButton_ = nullptr;
     QPushButton *openCameraButton_ = nullptr;

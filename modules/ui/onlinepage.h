@@ -2,19 +2,19 @@
 #define ONLINEPAGE_H
 
 #include <QImage>
-#include <QRect>
 #include <QWidget>
 
 class OnlineWorkflow;
 class RoiImageView;
 
 class QComboBox;
+class QCheckBox;
 class QDoubleSpinBox;
 class QLabel;
 class QLineEdit;
 class QPushButton;
-class QProgressBar;
 class QResizeEvent;
+class QSlider;
 class QSpinBox;
 class QStackedWidget;
 class QTextEdit;
@@ -40,17 +40,12 @@ private:
     void chooseSaveDirectory(QLineEdit *pathEdit, const QString &cameraName, bool leftCamera);
     void refreshCameraParameterUi();
     void refreshLensParameterUi();
+    void initializeLensAxes(bool leftLens);
+    void applyLensParameter(bool leftLens, int axis);
     void updateCameraConnectionUi();
     void updateTriggerModeUi();
     void startCapture();
     void stopCapture();
-    void captureAutoFocusReference();
-    void startAutoFocus();
-    void cancelAutoFocus();
-    void clearAutoFocusRoi(bool leftCamera);
-    void handleAutoFocusRoiChanged(bool leftCamera, const QRect &roi);
-    void invalidateAutoFocusResult(const QString &reason = QString());
-    void updateAutoFocusUi();
     void handleCameraFrame(bool leftCamera,
                            const QImage &image,
                            quint64 frameId,
@@ -68,6 +63,7 @@ private:
     QStackedWidget *controlStack_ = nullptr;
     QLabel *modeLabel_ = nullptr;
     QPushButton *modeSwitchButton_ = nullptr;
+    QPushButton *twoAOptimizationButton_ = nullptr;
 
     QComboBox *leftCameraCombo_ = nullptr;
     QComboBox *rightCameraCombo_ = nullptr;
@@ -80,11 +76,25 @@ private:
     QPushButton *openLeftLensButton_ = nullptr;
     QPushButton *openRightLensButton_ = nullptr;
 
-    QDoubleSpinBox *exposureSpin_ = nullptr;
+    QDoubleSpinBox *leftExposureSpin_ = nullptr;
+    QDoubleSpinBox *rightExposureSpin_ = nullptr;
     QComboBox *triggerModeCombo_ = nullptr;
-    QSpinBox *zoomSpin_ = nullptr;
-    QSpinBox *focusSpin_ = nullptr;
-    QSpinBox *irisSpin_ = nullptr;
+    QSlider *leftZoomSlider_ = nullptr;
+    QSlider *leftFocusSlider_ = nullptr;
+    QSlider *leftIrisSlider_ = nullptr;
+    QSlider *rightZoomSlider_ = nullptr;
+    QSlider *rightFocusSlider_ = nullptr;
+    QSlider *rightIrisSlider_ = nullptr;
+    QCheckBox *leftZoomInitializeCheck_ = nullptr;
+    QCheckBox *leftFocusInitializeCheck_ = nullptr;
+    QCheckBox *leftIrisInitializeCheck_ = nullptr;
+    QCheckBox *rightZoomInitializeCheck_ = nullptr;
+    QCheckBox *rightFocusInitializeCheck_ = nullptr;
+    QCheckBox *rightIrisInitializeCheck_ = nullptr;
+    QPushButton *initializeLeftLensButton_ = nullptr;
+    QPushButton *initializeRightLensButton_ = nullptr;
+    QLabel *leftLensInitializationLabel_ = nullptr;
+    QLabel *rightLensInitializationLabel_ = nullptr;
     QWidget *externalTriggerPanel_ = nullptr;
     QComboBox *leftTriggerSourceCombo_ = nullptr;
     QComboBox *rightTriggerSourceCombo_ = nullptr;
@@ -92,8 +102,22 @@ private:
     QComboBox *rightTriggerActivationCombo_ = nullptr;
     QComboBox *leftCaptureChannelCombo_ = nullptr;
     QComboBox *rightCaptureChannelCombo_ = nullptr;
-    bool cameraParameterRangesReady_ = false;
-    bool lensParameterRangesReady_ = false;
+    bool leftCameraParametersReady_ = false;
+    bool rightCameraParametersReady_ = false;
+    bool leftLensParametersReady_ = false;
+    bool rightLensParametersReady_ = false;
+    bool leftZoomAvailable_ = false;
+    bool leftFocusAvailable_ = false;
+    bool leftIrisAvailable_ = false;
+    bool rightZoomAvailable_ = false;
+    bool rightFocusAvailable_ = false;
+    bool rightIrisAvailable_ = false;
+    bool leftZoomInitialized_ = false;
+    bool leftFocusInitialized_ = false;
+    bool leftIrisInitialized_ = false;
+    bool rightZoomInitialized_ = false;
+    bool rightFocusInitialized_ = false;
+    bool rightIrisInitialized_ = false;
     bool leftSoftwareTriggerReady_ = false;
     bool rightSoftwareTriggerReady_ = false;
 
@@ -108,16 +132,6 @@ private:
     RoiImageView *rightPreviewView_ = nullptr;
     QImage leftLastFrame_;
     QImage rightLastFrame_;
-
-    QPushButton *captureAutoFocusReferenceButton_ = nullptr;
-    QPushButton *clearLeftRoiButton_ = nullptr;
-    QPushButton *clearRightRoiButton_ = nullptr;
-    QPushButton *startAutoFocusButton_ = nullptr;
-    QPushButton *cancelAutoFocusButton_ = nullptr;
-    QLabel *autoFocusStatusLabel_ = nullptr;
-    QLabel *autoFocusResultLabel_ = nullptr;
-    QProgressBar *autoFocusProgressBar_ = nullptr;
-    bool autoFocusResultReady_ = false;
 
     QComboBox *gimbalPortCombo_ = nullptr;
     QComboBox *synchronizerPortCombo_ = nullptr;

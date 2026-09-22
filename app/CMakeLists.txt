@@ -17,6 +17,5 @@ target_link_libraries(vibration
         camera
         lens
         serial
-        autofocus
         marker_tracking
 )

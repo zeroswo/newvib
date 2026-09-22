@@ -6,6 +6,7 @@
 #include "devAddr.h"
 
 #include <QElapsedTimer>
+#include <QStringList>
 #include <QThread>
 
 #include <algorithm>
@@ -335,6 +336,67 @@ struct LensController::Impl
             || !readU16(STATUS2, &status2, errorMessage)) {
             return false;
         }
+        axis->initialized = (status2 & descriptor.capabilityMask) == INIT_COMPLETED;
+        if (!axis->initialized) {
+            const QString message = QStringLiteral("%1 初始化未完成。").arg(descriptor.name);
+            setError(errorMessage, message);
+            emit q->errorOccurred(message);
+            return false;
+        }
+        return true;
+    }
+
+    bool initializeAxes(bool zoom, bool focus, bool iris, QString *errorMessage)
+    {
+        if (!handle) {
+            const QString message = QStringLiteral("镜头尚未打开。");
+            setError(errorMessage, message);
+            emit q->errorOccurred(message);
+            return false;
+        }
+        if (!zoom && !focus && !iris) {
+            const QString message = QStringLiteral("请至少选择一个需要初始化的镜头轴。");
+            setError(errorMessage, message);
+            emit q->errorOccurred(message);
+            return false;
+        }
+
+        auto initializeOne = [this, errorMessage](bool selected,
+                                                   const AxisDescriptor &descriptor,
+                                                   LensAxisParameters *axis,
+                                                   quint16 speed) {
+            if (!selected) {
+                return true;
+            }
+            if (!axis->available) {
+                const QString message = QStringLiteral("当前镜头不支持 %1。").arg(descriptor.name);
+                setError(errorMessage, message);
+                emit q->errorOccurred(message);
+                return false;
+            }
+            return initializeAxis(descriptor, axis, speed, errorMessage);
+        };
+
+        if (!initializeOne(zoom, zoomDescriptor, &snapshot.zoom, zoomSpeed)
+            || !initializeOne(focus, focusDescriptor, &snapshot.focus, focusSpeed)
+            || !initializeOne(iris, irisDescriptor, &snapshot.iris, irisSpeed)) {
+            emit q->parametersChanged(snapshot);
+            return false;
+        }
+
+        QStringList initializedAxes;
+        if (zoom) {
+            initializedAxes.push_back(QStringLiteral("Zoom"));
+        }
+        if (focus) {
+            initializedAxes.push_back(QStringLiteral("Focus"));
+        }
+        if (iris) {
+            initializedAxes.push_back(QStringLiteral("Iris"));
+        }
+        emit q->parametersChanged(snapshot);
+        emit q->statusChanged(QStringLiteral("%1 初始化完成。")
+                                  .arg(initializedAxes.join(QStringLiteral("、"))));
         return true;
     }
 
@@ -350,7 +412,7 @@ struct LensController::Impl
             emit q->errorOccurred(message);
             return false;
         }
-        if ((status2 & descriptor.capabilityMask) != INIT_COMPLETED) {
+        if (!axis->initialized || (status2 & descriptor.capabilityMask) != INIT_COMPLETED) {
             const QString message = QStringLiteral("%1 尚未完成初始化。").arg(descriptor.name);
             setError(errorMessage, message);
             emit q->errorOccurred(message);
@@ -427,26 +489,17 @@ struct LensController::Impl
             return false;
         }
 
-        // STATUS2 对应位非 0 表示这个轴还需要初始化。只初始化镜头实际支持的轴。
-        if (snapshot.zoom.available && (status2 & ZOOM_MASK) != INIT_COMPLETED
-            && !initializeAxis(zoomDescriptor, &snapshot.zoom, zoomSpeed, errorMessage)) {
-            closeDevice();
-            return false;
-        }
-        if (snapshot.focus.available && (status2 & FOCUS_MASK) != INIT_COMPLETED
-            && !initializeAxis(focusDescriptor, &snapshot.focus, focusSpeed, errorMessage)) {
-            closeDevice();
-            return false;
-        }
-        if (snapshot.iris.available && (status2 & IRIS_MASK) != INIT_COMPLETED
-            && !initializeAxis(irisDescriptor, &snapshot.iris, irisSpeed, errorMessage)) {
-            closeDevice();
-            return false;
-        }
+        snapshot.zoom.initialized = snapshot.zoom.available
+            && (status2 & ZOOM_MASK) == INIT_COMPLETED;
+        snapshot.focus.initialized = snapshot.focus.available
+            && (status2 & FOCUS_MASK) == INIT_COMPLETED;
+        snapshot.iris.initialized = snapshot.iris.available
+            && (status2 & IRIS_MASK) == INIT_COMPLETED;
 
         emit q->deviceStateChanged(true);
         emit q->parametersChanged(snapshot);
-        emit q->statusChanged(QStringLiteral("镜头控制器已打开：%1").arg(currentSerialNumber));
+        emit q->statusChanged(QStringLiteral("镜头控制器已打开，未执行自动初始化：%1")
+                                  .arg(currentSerialNumber));
         return true;
     }
 
@@ -539,6 +592,14 @@ QString LensController::serialNumber() const
 LensParameterSnapshot LensController::parameters() const
 {
     return impl_->snapshot;
+}
+
+bool LensController::initializeAxes(bool zoom,
+                                    bool focus,
+                                    bool iris,
+                                    QString *errorMessage)
+{
+    return impl_->initializeAxes(zoom, focus, iris, errorMessage);
 }
 
 bool LensController::setZoom(quint16 position, QString *errorMessage)
