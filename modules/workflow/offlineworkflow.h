@@ -2,6 +2,7 @@
 #define OFFLINEWORKFLOW_H
 
 #include "findcircle.h"
+#include "algorithmsettings.h"
 #include "markermatcher.h"
 
 #include <QRect>
@@ -74,6 +75,7 @@ class OfflineWorkflow
 {
 public:
     void reset();
+    WorkflowResult setAlgorithmSettings(const AlgorithmSettings& settings);
     void setImagePairs(const QVector<OfflineImagePair>& pairs);
     WorkflowResult setCalibrationFile(const QString& filePath);
     WorkflowResult selectPair(int index);
@@ -131,6 +133,7 @@ private:
     void clearDetectionResults();
     void rebuildFlattenedPointLists();
 
+    AlgorithmSettings settings_;
     QVector<OfflineImagePair> pairs_;
     QString calibrationFilePath_;
     int currentPairIndex_ = -1;

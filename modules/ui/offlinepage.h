@@ -6,6 +6,7 @@
 #include <QStringList>
 #include <QWidget>
 
+class AlgorithmParameterPanel;
 class QLabel;
 class QLineEdit;
 class QListWidget;
@@ -49,6 +50,7 @@ private:
     void appendLog(const QString &message);
     QStringList imageNameFilters() const;
 
+    AlgorithmParameterPanel* parameters_ = nullptr;
     QLineEdit *dataDirectoryEdit_ = nullptr;
     QLineEdit *calibrationFileEdit_ = nullptr;
     QListWidget *imagePairList_ = nullptr;

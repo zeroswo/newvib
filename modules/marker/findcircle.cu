@@ -68,11 +68,7 @@ constexpr int kEdgePointBorderPixels = 2;
 constexpr double kGradientComparisonEpsilonMultiplier = 1000.0;
 
 // ---- 弧段 GPU 重连参数 ----------------------------------------------------
-// tail 到另一弧 head 的欧氏搜索半径，px。增大可跨更大断口，也增加误连候选。
-constexpr double kArcReconnectSearchRadiusPixels = 12.0;
-// 每条弧选择 pre/next 时检查自身在联合圆上的径向 RMS；超过本值不连接。
-// 单位 px。3.0 是沿用现有误差量级的初值，须用真实图像验证。
-constexpr double kArcReconnectMaxRmsPixels = 2.5;
+// 重连半径和 RMS 门槛由本次调用的 FindCircleParameters 传入 GPU。
 // 每条弧选 pre/next 时，自身 RMS 必须比单独拟合时下降；双方确认交给互反。
 // 单位 px；只排除浮点舍入造成的伪下降，不是相对改善比例。
 constexpr double kArcReconnectRmsImprovementEpsilonPixels = 1e-9;
@@ -86,9 +82,7 @@ constexpr double kArcReconnectMinVariance = 1e-12;
 // 一维 kernel 调度参数；pair kernel 使用 grid-stride 覆盖全部候选。
 constexpr int kArcReconnectThreads = 128;
 constexpr int kArcReconnectMaxBlocks = 4096;
-static_assert(kArcReconnectSearchRadiusPixels > 0.0 &&
-                  kArcReconnectMaxRmsPixels > 0.0 &&
-                  kArcReconnectRmsImprovementEpsilonPixels >= 0.0 &&
+static_assert(kArcReconnectRmsImprovementEpsilonPixels >= 0.0 &&
                   kArcReconnectMinPoints >= 3 &&
                   kArcReconnectMinNormalizedDeterminant > 0.0 &&
                   kArcReconnectMinNormalizedDeterminant < 0.25 &&
@@ -108,34 +102,7 @@ static_assert(kEdgePointBorderPixels >= 2 &&
 static_assert(kGradientComparisonEpsilonMultiplier > 0.0,
               "Gradient comparison epsilon multiplier must be positive.");
 
-// ---- B. 高斯核与 CUDA 链导出参数 -------------------------------------------
-struct ContourExtractionConfig {
-    // 高斯核尾部的十进制衰减量。当前 3.0 使核半径截断在权重约 10^-3
-    // 的位置。调大可保留更完整的高斯尾部但核更宽、卷积更慢；必须 >0。
-    double gaussianTailLog10Attenuation;
-
-    // 输出给 CPU 的单条轮廓最少点数（包含边界）。
-    // 调大可更早滤除碎链，但也可能删除本可参与重连的短弧；必须 >=3。
-    int minExportedContourPoints;
-
-    // 输出给 CPU 的单条轮廓最多点数（包含边界）。
-    // 调小可限制异常超长链的内存/CPU开销，但会删除大目标轮廓；
-    // 必须不小于 minExportedContourPoints。
-    int maxExportedContourPoints;
-};
-
-constexpr ContourExtractionConfig kContourExtractionConfig = {
-    3.0,   // gaussianTailLog10Attenuation
-    6,     // minExportedContourPoints；保持原 chainPointCount > 5
-    1499   // maxExportedContourPoints；保持原 chainPointCount < 1500
-};
-static_assert(
-    kContourExtractionConfig.gaussianTailLog10Attenuation > 0.0 &&
-        kContourExtractionConfig.minExportedContourPoints >= 3 &&
-        kContourExtractionConfig.maxExportedContourPoints >=
-            kContourExtractionConfig.minExportedContourPoints,
-    "Contour extraction parameters are inconsistent.");
-
+// 高斯核尾部衰减与导出轮廓点数范围见 findcircleparameters.inc。
 
 } // namespace
 
@@ -252,7 +219,7 @@ __global__ void computeBaselineRms(const double2* points, const GpuArcDescriptor
 
 __device__ PairResidual pairScore(const double2* points,
                            GpuArcDescriptor a, GpuArcDescriptor b,
-                           Moments ma, Moments mb)
+                           Moments ma, Moments mb, double reconnectRadius)
 {
     const PairResidual rejected = {CUDART_INF, CUDART_INF};
     if (a.closed || b.closed ||
@@ -263,7 +230,7 @@ __device__ PairResidual pairScore(const double2* points,
     const double dx = points[a.begin + a.count - 1].x - points[b.begin].x;
     const double dy = points[a.begin + a.count - 1].y - points[b.begin].y;
     if (dx * dx + dy * dy >
-        kArcReconnectSearchRadiusPixels * kArcReconnectSearchRadiusPixels)
+        reconnectRadius * reconnectRadius)
         return rejected;
 
     // 等弧权重 Kasa：min 1/(2Na) Σa F² + 1/(2Nb) Σb F²。
@@ -294,7 +261,7 @@ __device__ PairResidual pairScore(const double2* points,
 }
 
 __global__ void scorePairs(const double2* points, const GpuArcDescriptor* arcs,
-                          const Moments* moments, int count, PairResidual* scores)
+                          const Moments* moments, int count, PairResidual* scores, double reconnectRadius)
 {
     const size_t total = static_cast<size_t>(count) * count;
     for (size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -302,12 +269,12 @@ __global__ void scorePairs(const double2* points, const GpuArcDescriptor* arcs,
         const int from = static_cast<int>(index / count);
         const int to = static_cast<int>(index % count);
         scores[index] = from == to ? PairResidual{CUDART_INF, CUDART_INF} :
-            pairScore(points, arcs[from], arcs[to], moments[from], moments[to]);
+            pairScore(points, arcs[from], arcs[to], moments[from], moments[to], reconnectRadius);
     }
 }
 
 __global__ void selectBest(const PairResidual* scores, const double* baseline,
-                           int count, int* next, int* previous)
+                           int count, int* next, int* previous, double maxRms)
 {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x;
          i < count; i += blockDim.x * gridDim.x) {
@@ -320,12 +287,12 @@ __global__ void selectBest(const PairResidual* scores, const double* baseline,
             const double b = scores[static_cast<size_t>(j) * count + i].toRms;
             if (isfinite(baseline[i]) &&
                 baseline[i] - a > kArcReconnectRmsImprovementEpsilonPixels &&
-                a <= kArcReconnectMaxRmsPixels && a < outgoing) {
+                a <= maxRms && a < outgoing) {
                 outgoing = a; n = j;
             }
             if (isfinite(baseline[i]) &&
                 baseline[i] - b > kArcReconnectRmsImprovementEpsilonPixels &&
-                b <= kArcReconnectMaxRmsPixels && b < incoming) {
+                b <= maxRms && b < incoming) {
                 incoming = b; p = j;
             }
         }
@@ -411,7 +378,8 @@ int blocksFor(size_t count)
 
 GpuArcLinks findcircle_internal::reconnectArcsGpu(
     const std::vector<cv::Point2d>& points,
-    const std::vector<GpuArcDescriptor>& arcs)
+    const std::vector<GpuArcDescriptor>& arcs,
+    const FindCircleParameters& parameters)
 {
     using namespace arc_reconnect_cuda;
     GpuArcLinks result;
@@ -461,10 +429,10 @@ GpuArcLinks findcircle_internal::reconnectArcsGpu(
         static_cast<int>(count), baseline.get());
     checked(cudaGetLastError(), "baseline RMS launch");
     scorePairs<<<blocksFor(pairCount), kArcReconnectThreads>>>(dp.get(), da.get(), dm.get(),
-        static_cast<int>(count), scores.get());
+        static_cast<int>(count), scores.get(), parameters.reconnectRadius);
     checked(cudaGetLastError(), "score launch");
     selectBest<<<arcBlocks, kArcReconnectThreads>>>(scores.get(), baseline.get(),
-        static_cast<int>(count), next.get(), previous.get());
+        static_cast<int>(count), next.get(), previous.get(), parameters.reconnectMaxRms);
     checked(cudaGetLastError(), "selection launch");
     filterLinks<<<arcBlocks, kArcReconnectThreads>>>(da.get(), scores.get(),
         static_cast<int>(count), next.get(), previous.get(),
@@ -896,6 +864,7 @@ __global__
     }
 }
 
+
 #endif // FITELLIPSE_HOST_ONLY
 
 /* 创建由 X、Y、curve_limits 和 curve_closed 组成的链式边缘点列表。
@@ -906,7 +875,7 @@ void list_chained_edge_points(double** x, double** y, int* N, int** curve_limits
                                bool** curve_closed, int* M, int* next, int* prev,
                                const int* valid, double* Ex, double* Ey,
                                int rows, int cols,
-                               bool verboseLogs)
+                               bool verboseLogs, const FindCircleParameters& parameters)
 {
     std::ostream& detailLog = detailLogStream(verboseLogs);
     // Initialize output: x, y, curve_limits, curve_closed, N, and M
@@ -984,9 +953,9 @@ void list_chained_edge_points(double** x, double** y, int* N, int** curve_limits
         const int chainPointCount = static_cast<int>(chainIndices.size());
         if (malformedCycle ||
             chainPointCount <
-                kContourExtractionConfig.minExportedContourPoints ||
+                parameters.minExportedContourPoints ||
             chainPointCount >
-                kContourExtractionConfig.maxExportedContourPoints) {
+                parameters.maxExportedContourPoints) {
             continue;
         }
 
@@ -1038,9 +1007,9 @@ void devernayImpl(double** x, double** y, int* N, int** curve_limits,
     static int debug_frame_id = 0;
     int frame_id = debug_frame_id++;
 
-    // 高斯核截断半径由 sigma 和顶部统一配置的尾部衰减量共同决定。
+    // 高斯核截断半径由本次运行的 sigma 与尾部衰减量共同决定。
     const double precision =
-        kContourExtractionConfig.gaussianTailLog10Attenuation;
+        options.parameters.gaussianTailLog10Attenuation;
     int offset, n;
     offset = (int)ceil(
         sigma * sqrt(2.0 * precision * log(10.0)));
@@ -1289,7 +1258,7 @@ void devernayImpl(double** x, double** y, int* N, int** curve_limits,
     list_chained_edge_points(x, y, N, curve_limits, curve_closed, M,
                              tmpNext, tmpPrev, tmpValid, tmpEx, tmpEy,
                              cols, rows,
-                             options.verboseLogs);
+                             options.verboseLogs, options.parameters);
     {
         const auto now = FindCircleClock::now();
         exportMs = elapsedMilliseconds(stageStart, now);
@@ -1464,6 +1433,24 @@ int findcircle_test(cv::Mat img, double sigma, double th_h, double th_l,
 {
     return findcircleImpl(img, sigma, th_h, th_l, markers,
                           kDeveloperTestRunOptions);
+}
+
+
+int findcircle(cv::Mat img, const FindCircleParameters& parameters, std::vector<Point2D>& markers)
+{
+    std::string error;
+    if (!validateFindCircleParameters(parameters, &error)) throw std::invalid_argument(error);
+    auto options = kOfflineRunOptions;
+    options.parameters = parameters;
+    return findcircleImpl(img, parameters.sigma, parameters.highThreshold, parameters.lowThreshold, markers, options);
+}
+int findcircle_test(cv::Mat img, const FindCircleParameters& parameters, std::vector<Point2D>& markers)
+{
+    std::string error;
+    if (!validateFindCircleParameters(parameters, &error)) throw std::invalid_argument(error);
+    auto options = kDeveloperTestRunOptions;
+    options.parameters = parameters;
+    return findcircleImpl(img, parameters.sigma, parameters.highThreshold, parameters.lowThreshold, markers, options);
 }
 
 #endif // FITELLIPSE_HOST_ONLY

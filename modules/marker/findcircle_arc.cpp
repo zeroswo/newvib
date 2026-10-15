@@ -22,48 +22,6 @@ namespace {
 // 修改后应结合三色分类图与重连日志复测。
 // ============================================================================
 
-// ---- C. 弧段转向初筛参数 ---------------------------------------------------
-struct ArcClassificationConfig {
-    // 计算局部叉积时，中心点向前、向后各跨越的链点数。
-    // 调大更抗像素抖动，但会抹平短弧的局部曲率；有效范围：>=1。
-    int turnWindowPoints;
-
-    // 归一化叉积绝对值不超过本值时记为“中性转角”。
-    // 归一化叉积等价于转角正弦；0.01 约忽略 0.57° 内的微小转向。
-    // 调大将产生更多 UNKNOWN，调小会把噪声也计入正负序列；范围：[0,1)。
-    double normalizedCrossDeadZone;
-
-    // 给弧段判定顺/逆方向所需的最少非中性转角数。
-    // 不足时保持 UNKNOWN，但仍允许与同组弧段继续聚合；有效范围：>=1。
-    int minValidTurns;
-
-    // 主符号数量/有效转角数量的最低比例。
-    // 调大使顺/逆弧更纯、更保守；调小提高召回但会接纳波动弧；范围：[0.5,1]。
-    double minDominantSignRatio;
-
-    // 相邻有效转角符号的最大变号率；闭环还统计末项到首项。
-    // 调小要求转向更一致，调大允许更多局部反转；范围：[0,1]。
-    double maxSignFlipRate;
-};
-
-constexpr ArcClassificationConfig kArcClassificationConfig = {
-    3,     // turnWindowPoints
-    0.01,  // normalizedCrossDeadZone
-    6,     // minValidTurns
-    0.70,  // minDominantSignRatio
-    0.25   // maxSignFlipRate
-};
-static_assert(
-    kArcClassificationConfig.turnWindowPoints >= 1 &&
-        kArcClassificationConfig.normalizedCrossDeadZone >= 0.0 &&
-        kArcClassificationConfig.normalizedCrossDeadZone < 1.0 &&
-        kArcClassificationConfig.minValidTurns >= 1 &&
-        kArcClassificationConfig.minDominantSignRatio >= 0.5 &&
-        kArcClassificationConfig.minDominantSignRatio <= 1.0 &&
-        kArcClassificationConfig.maxSignFlipRate >= 0.0 &&
-        kArcClassificationConfig.maxSignFlipRate <= 1.0,
-    "Arc classification parameters are outside their valid ranges.");
-
 // ---- H. 内部数值容差 -------------------------------------------------------
 // 这些值用于避免除零、退化向量和近零面积导致的数值不稳定，不是业务目标
 // 尺寸或质量阈值。通常不应随样图标定而修改。
@@ -162,7 +120,7 @@ bool pointsCoincide(const cv::Point2d& first, const cv::Point2d& second)
 }
 
 ArcTurnStats calculateArcTurnStats(const std::vector<cv::Point2d>& points,
-                                   bool closed)
+                                   bool closed, const FindCircleParameters& parameters)
 {
     ArcTurnStats stats;
     const int pointCount = static_cast<int>(points.size());
@@ -171,7 +129,7 @@ ArcTurnStats calculateArcTurnStats(const std::vector<cv::Point2d>& points,
     }
 
     const int maxWindow = std::max(1, (pointCount - 1) / 2);
-    const int window = std::min(kArcClassificationConfig.turnWindowPoints,
+    const int window = std::min(parameters.turnWindowPoints,
                                 maxWindow);
     if (!closed && pointCount <= 2 * window) {
         return stats;
@@ -202,7 +160,7 @@ ArcTurnStats calculateArcTurnStats(const std::vector<cv::Point2d>& points,
             cross2d(firstVector, secondVector) / denominator;
         if (!std::isfinite(normalizedCross) ||
             std::abs(normalizedCross) <=
-                kArcClassificationConfig.normalizedCrossDeadZone) {
+                parameters.normalizedCrossDeadZone) {
             ++stats.neutralCount;
             continue;
         }
@@ -243,10 +201,10 @@ ArcTurnStats calculateArcTurnStats(const std::vector<cv::Point2d>& points,
             static_cast<double>(transitionCount);
     }
 
-    if (stats.validCount >= kArcClassificationConfig.minValidTurns &&
+    if (stats.validCount >= parameters.minValidTurns &&
         stats.dominantSignRatio >=
-            kArcClassificationConfig.minDominantSignRatio &&
-        stats.signFlipRate <= kArcClassificationConfig.maxSignFlipRate) {
+            parameters.minDominantSignRatio &&
+        stats.signFlipRate <= parameters.maxSignFlipRate) {
         stats.statisticalDirection =
             stats.positiveCount >= stats.negativeCount
                 ? ArcDirection::Clockwise
@@ -292,9 +250,9 @@ double signedAreaEpsilon(const std::vector<cv::Point2d>& points)
         boundsArea * kNumericalTolerance.signedAreaRelativeEpsilon);
 }
 
-void updateArcDescriptor(ArcContour& arc)
+void updateArcDescriptor(ArcContour& arc, const FindCircleParameters& parameters)
 {
-    arc.turnStats = calculateArcTurnStats(arc.points, arc.closed);
+    arc.turnStats = calculateArcTurnStats(arc.points, arc.closed, parameters);
     arc.signedArea2 = arc.closed ? calculateSignedArea2(arc.points) : 0.0;
     arc.areaDirection = ArcDirection::Unknown;
     arc.direction = arc.turnStats.statisticalDirection;
@@ -325,7 +283,7 @@ std::vector<ArcContour> buildArcContours(const double* xpos,
                                          const int* curveLimits,
                                          const bool* curveClosed,
                                          int contourCount,
-                                         bool verboseLogs)
+                                         bool verboseLogs, const FindCircleParameters& parameters)
 {
     std::ostream& detailLog = detailLogStream(verboseLogs);
     std::vector<ArcContour> arcs;
@@ -352,7 +310,7 @@ std::vector<ArcContour> buildArcContours(const double* xpos,
             pointsCoincide(arc.points.front(), arc.points.back())) {
             arc.points.pop_back();
         }
-        updateArcDescriptor(arc);
+        updateArcDescriptor(arc, parameters);
 
         detailLog << "[arc_class] contour=" << contour
                   << " points=" << arc.points.size()
@@ -469,7 +427,7 @@ void reconnectArcContours(std::vector<ArcContour>& arcs,
         points.insert(points.end(), arc.points.begin(), arc.points.end());
     }
     const auto gpuStart = FindCircleClock::now();
-    const GpuArcLinks links = reconnectArcsGpu(points, descriptors);
+    const GpuArcLinks links = reconnectArcsGpu(points, descriptors, options.parameters);
     const double gpuMs = elapsedMilliseconds(gpuStart, FindCircleClock::now());
     size_t linkCount = 0;
     for (int i = 0; i < static_cast<int>(arcs.size()); ++i) {
@@ -612,7 +570,7 @@ ArcProcessingStats processArcContours(double* xpos,
               << std::endl;
     std::vector<ArcContour> arcs = buildArcContours(
         xpos, ypos, curveLimits, curveClosed, contourCount,
-        options.verboseLogs);
+        options.verboseLogs, options.parameters);
     result.buildMs = elapsedMilliseconds(buildStart, FindCircleClock::now());
 
     // 阶段 2：开发模式保存“初筛后、重连前”的三色图，用于区分分类和重连问题。

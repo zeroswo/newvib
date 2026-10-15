@@ -87,6 +87,17 @@ bool pointOrder(const MarkerPoint2D& first, const MarkerPoint2D& second)
 
 } // namespace
 
+WorkflowResult OfflineWorkflow::setAlgorithmSettings(const AlgorithmSettings& settings)
+{
+    std::string error;
+    if (!validateFindCircleParameters(settings.detection, &error)) return {false, QString::fromStdString(error)};
+    if (!validateMarkerMatchParameters(settings.spatial, &error) || !validateMarkerMatchParameters(settings.temporal, &error)) return {false, QString::fromStdString(error)};
+    if (!validateTemplateMatchParameters(settings.templateMatching)) return {false, "模板匹配参数无效。"};
+    settings_ = settings;
+    clearDetectionResults();
+    return {true, "算法参数已应用，旧检测、位移和 PCA 结果已清空。"};
+}
+
 void OfflineWorkflow::reset()
 {
     // reset 表示重新开始一次离线测量：输入、ROI、检测、匹配和位移都清空。
@@ -642,7 +653,7 @@ WorkflowResult OfflineWorkflow::runMarkerDetectionForPair(
             return {false, "右图 ROI 超出图像范围或为空。"};
         }
     } else {
-        rightRoi = matchTemplateCUDA(rightImage, leftTemplate);
+        rightRoi = matchTemplateCUDA(rightImage, leftTemplate, nullptr, nullptr, settings_.templateMatching);
         rightRoiSource = "模板匹配 ROI";
         if (rightRoi.empty()) {
             return {false, "模板匹配失败：未能在右图找到对应 ROI。"};
@@ -656,17 +667,13 @@ WorkflowResult OfflineWorkflow::runMarkerDetectionForPair(
     const cv::Mat leftRoiImage = leftImage(leftRoi).clone();
     const cv::Mat rightRoiImage = rightImage(rightRoi).clone();
 
-    // 与原离线 demo 保持一致的检测参数。匹配参数集中定义在
-    // MarkerMatchParameters，后续调参不需要改 findcircle。
-    constexpr double sigma = 1.0;
-    constexpr double highThreshold = 15.0;
-    constexpr double lowThreshold = 10.0;
+    // 当前调用只读取已经应用的参数快照。默认值沿用原离线流程。
     std::vector<Point2D> leftMarkers;
     std::vector<Point2D> rightMarkers;
     const int leftCount = findcircle(
-        leftRoiImage, sigma, highThreshold, lowThreshold, leftMarkers);
+        leftRoiImage, settings_.detection, leftMarkers);
     const int rightCount = findcircle(
-        rightRoiImage, sigma, highThreshold, lowThreshold, rightMarkers);
+        rightRoiImage, settings_.detection, rightMarkers);
     if (leftCount <= 0 || rightCount <= 0
         || leftMarkers.empty() || rightMarkers.empty()) {
         return {false, QString("标志点识别失败：左图 %1 点，右图 %2 点。")
@@ -682,7 +689,7 @@ WorkflowResult OfflineWorkflow::runMarkerDetectionForPair(
         toMatchPoints(leftDetected),
         toMatchPoints(rightDetected),
         MarkerMatchMode::SpatialStereo,
-        MarkerMatchParameters(),
+        settings_.spatial,
         &stereoContext);
     if (!spatial.ok) {
         return {false, "左右空间匹配失败：" + QString::fromStdString(spatial.message)};
@@ -734,7 +741,7 @@ WorkflowResult OfflineWorkflow::runMarkerDetectionForPair(
         const MarkerMatchResult temporal = matchMarkerPoints(
             toMatchPoints(temporalReferenceFrame->leftPoints),
             toMatchPoints(currentLeftPoints),
-            MarkerMatchMode::Temporal);
+            MarkerMatchMode::Temporal, settings_.temporal);
         if (!temporal.ok) {
             return {false, "跨时刻匹配失败：" + QString::fromStdString(temporal.message)};
         }

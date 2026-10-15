@@ -1,4 +1,4 @@
-﻿#include "templatematch.h"
+#include "templatematch.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -12,7 +12,8 @@
 cv::Rect matchTemplateCUDA(const cv::Mat& img_ori,
                            const cv::Mat& img_temp,
                            double* bestScore,
-                           double* secondBestScore)
+                           double* secondBestScore,
+                           const TemplateMatchParameters& parameters)
 {
     if (bestScore != nullptr) {
         *bestScore = std::numeric_limits<double>::quiet_NaN();
@@ -20,6 +21,7 @@ cv::Rect matchTemplateCUDA(const cv::Mat& img_ori,
     if (secondBestScore != nullptr) {
         *secondBestScore = std::numeric_limits<double>::quiet_NaN();
     }
+    if (!validateTemplateMatchParameters(parameters)) return {};
 
     // 输入有效性检查
     if (img_ori.empty() || img_temp.empty()) {
@@ -76,7 +78,8 @@ cv::Rect matchTemplateCUDA(const cv::Mat& img_ori,
 
     // 屏蔽主峰周围的重叠响应，再取一个空间上独立的次峰。调用方可以用
     // 峰值差识别重复纹理或歧义匹配；结果图太小时次峰保持 NaN。
-    if (secondBestScore != nullptr && result.total() > 1) {
+    double secondPeak = std::numeric_limits<double>::quiet_NaN();
+    if ((secondBestScore != nullptr || parameters.minimumPeakGap > 0) && result.total() > 1) {
         cv::Mat suppressed = result.clone();
         // top-left 仍相差不足一个模板尺寸的候选和主匹配区域重叠，属于同一
         // 响应峰的裙边；全部屏蔽后，剩下的次峰才代表空间独立候选。
@@ -101,14 +104,16 @@ cv::Rect matchTemplateCUDA(const cv::Mat& img_ori,
                       &secondMinLoc,
                       &secondMaxLoc);
         if (std::isfinite(secondMaxVal)) {
-            *secondBestScore = secondMaxVal;
+            secondPeak = secondMaxVal;
+            if (secondBestScore) *secondBestScore = secondMaxVal;
         }
     }
 
     std::cout << "Best match score: " << maxVal << std::endl;
     std::cout << "Best match location: (" << maxLoc.x << ", " << maxLoc.y << ")" << std::endl;
 
-    if (!std::isfinite(maxVal) || maxVal <= 0.0) {
+    if (!std::isfinite(maxVal) || maxVal <= 0 || maxVal < parameters.minimumScore
+        || (std::isfinite(secondPeak) && maxVal - secondPeak < parameters.minimumPeakGap)) {
         std::cerr << "[matchTemplateCUDA] Low match score, template matching may have failed" << std::endl;
         return cv::Rect();
     }

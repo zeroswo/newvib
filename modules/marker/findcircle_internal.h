@@ -22,6 +22,7 @@ struct FindCircleRunOptions {
     bool saveDebugImages;
     bool verboseLogs;
     const char* timingMode;
+    FindCircleParameters parameters{};
 };
 
 constexpr FindCircleRunOptions kOfflineRunOptions = {
@@ -95,9 +96,10 @@ struct GpuArcLinks {
 
 // Kasa 拟合 + 逐弧几何 RMS 评分，GPU 双向选优、互反和 UNKNOWN 冲突处理。
 // 返回的边互反且每个端点至多一条；CUDA/输入错误抛出异常，不返回半成品。
-// 参数集中在 findcircle.cu 文件头部的“弧段 GPU 重连参数”。
+// 业务阈值按值传入本次运行；数值容差和调度常量留在 findcircle.cu。
 GpuArcLinks reconnectArcsGpu(const std::vector<cv::Point2d>& points,
-                            const std::vector<GpuArcDescriptor>& arcs);
+                            const std::vector<GpuArcDescriptor>& arcs,
+                            const FindCircleParameters& parameters);
 
 ArcProcessingStats processArcContours(
     double* xpos,

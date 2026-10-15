@@ -8,6 +8,8 @@ target_sources(marker PRIVATE
     stereocalibration.cpp
     stereotriangulation.cpp
     templatematch.cu
+    findcircleparameters.h
+    findcircleparameters.inc
     findcircle.h
     findcircle_internal.h
     markermatcher.h

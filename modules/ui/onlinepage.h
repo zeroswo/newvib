@@ -15,6 +15,8 @@ class QLineEdit;
 class QPushButton;
 class QResizeEvent;
 class QSlider;
+class QHideEvent;
+class QSplitter;
 class QSpinBox;
 class QStackedWidget;
 class QTextEdit;
@@ -27,6 +29,7 @@ public:
     explicit OnlinePage(QWidget *parent = nullptr);
 
 protected:
+    void hideEvent(QHideEvent* event) override;
     void resizeEvent(QResizeEvent *event) override;
 
 private:
@@ -52,7 +55,6 @@ private:
                            quint64 timestamp);
     void updatePreview(RoiImageView *view, const QImage &image, const QString &emptyText);
     void showPendingMessage(const QString &message);
-    void switchControlPanel();
     void refreshSerialPorts();
     void updateGimbalConnectionUi(bool connected);
     void updateSynchronizerConnectionUi(bool connected);
@@ -60,10 +62,7 @@ private:
 
     OnlineWorkflow *workflow_ = nullptr;
 
-    QStackedWidget *controlStack_ = nullptr;
-    QLabel *modeLabel_ = nullptr;
-    QPushButton *modeSwitchButton_ = nullptr;
-    QPushButton *twoAOptimizationButton_ = nullptr;
+    QSplitter* previewSplitter_ = nullptr;
 
     QComboBox *leftCameraCombo_ = nullptr;
     QComboBox *rightCameraCombo_ = nullptr;

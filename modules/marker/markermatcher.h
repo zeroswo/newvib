@@ -70,6 +70,8 @@ struct StereoMatchContext
     std::array<double, 12> projectionRight{};
 };
 
+bool validateMarkerMatchParameters(const MarkerMatchParameters& parameters, std::string* errorMessage = nullptr);
+
 struct MarkerPairCost
 {
     double type = 0.0;

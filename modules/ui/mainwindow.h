@@ -22,6 +22,7 @@ private:
     QStackedWidget *pages_ = nullptr;
     QPushButton *offlineButton_ = nullptr;
     QPushButton *onlineButton_ = nullptr;
+    QPushButton *optimizationButton_ = nullptr;
     QPushButton *developerButton_ = nullptr;
 };
 

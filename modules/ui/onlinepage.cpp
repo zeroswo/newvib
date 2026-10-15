@@ -11,6 +11,9 @@
 #include <QFrame>
 #include <QGridLayout>
 #include <QGroupBox>
+#include <QHideEvent>
+#include <QSplitter>
+#include <QTabWidget>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -177,94 +180,39 @@ OnlinePage::OnlinePage(QWidget *parent)
     : QWidget(parent)
     , workflow_(new OnlineWorkflow(this))
 {
-    auto *outerLayout = new QVBoxLayout(this);
-    outerLayout->setContentsMargins(0, 0, 0, 0);
-
-    auto *scrollArea = new QScrollArea(this);
-    scrollArea->setWidgetResizable(true);
-    scrollArea->setFrameShape(QFrame::NoFrame);
-    outerLayout->addWidget(scrollArea);
-
-    auto *content = new QWidget(scrollArea);
-    content->setMinimumWidth(1660);
-
-    auto *rootLayout = new QVBoxLayout(content);
-    rootLayout->setContentsMargins(40, 32, 40, 28);
-    rootLayout->setSpacing(16);
-
-    // 标题栏中的单个按钮只切换上半区，下方双图像区始终保持原位置和伸缩比例。
-    auto *titleLayout = new QHBoxLayout;
-    auto *title = new QLabel(QStringLiteral("在线测量"), content);
-    title->setStyleSheet(QStringLiteral("font-size: 26px; font-weight: 600; color: #1f2933;"));
-    titleLayout->addWidget(title);
-    titleLayout->addStretch();
-
-    modeLabel_ = new QLabel(QStringLiteral("当前调整：相机和镜头"), content);
-    modeLabel_->setStyleSheet(QStringLiteral("color: #52606d;"));
-    titleLayout->addWidget(modeLabel_);
-
-    twoAOptimizationButton_ = new QPushButton(QStringLiteral("2A优化"), content);
-    twoAOptimizationButton_->setMinimumSize(110, 42);
-    twoAOptimizationButton_->setAccessibleName(QStringLiteral("在线测量2A优化"));
-    titleLayout->addWidget(twoAOptimizationButton_);
-
-    modeSwitchButton_ = new QPushButton(QStringLiteral("切换到：同步器和云台"), content);
-    modeSwitchButton_->setMinimumSize(230, 42);
-    modeSwitchButton_->setAccessibleName(QStringLiteral("切换在线测量上半区控制面板"));
-    titleLayout->addWidget(modeSwitchButton_);
-    rootLayout->addLayout(titleLayout);
-
-    controlStack_ = new QStackedWidget(content);
-    controlStack_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-    controlStack_->addWidget(createCameraLensPanel(controlStack_));
-    controlStack_->addWidget(createSerialControlPanel(controlStack_));
-    rootLayout->addWidget(controlStack_);
-
-    // 双路图像显示不属于切换栈，切换硬件控制页时不会被隐藏或重新创建。
-    auto *previewBox = new QGroupBox(QStringLiteral("设备采集画面"), content);
-    auto *previewLayout = new QGridLayout(previewBox);
-    previewLayout->setContentsMargins(16, 20, 16, 16);
-    previewLayout->setSpacing(16);
-
-    previewLayout->addWidget(new QLabel(QStringLiteral("左相机"), previewBox), 0, 0);
-    previewLayout->addWidget(new QLabel(QStringLiteral("右相机"), previewBox), 0, 1);
-    leftPreviewView_ = new RoiImageView(previewBox);
-    rightPreviewView_ = new RoiImageView(previewBox);
-    leftPreviewView_->setPlaceholderText(QStringLiteral("左相机预览"));
-    rightPreviewView_->setPlaceholderText(QStringLiteral("右相机预览"));
-    leftPreviewView_->setAccessibleName(QStringLiteral("左相机预览区"));
-    rightPreviewView_->setAccessibleName(QStringLiteral("右相机预览区"));
-    leftPreviewView_->setSelectionEnabled(false);
-    rightPreviewView_->setSelectionEnabled(false);
-    const QList<RoiImageView *> previewViews = {leftPreviewView_, rightPreviewView_};
-    for (int i = 0; i < previewViews.size(); ++i) {
-        RoiImageView *view = previewViews.at(i);
-        view->setMinimumSize(680, 430);
-        view->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-        previewLayout->addWidget(view, 1, i);
-    }
-    previewLayout->setColumnStretch(0, 1);
-    previewLayout->setColumnStretch(1, 1);
-    rootLayout->addWidget(previewBox, 1);
-
-    statusLabel_ = new QLabel(
-        QStringLiteral("状态：请扫描设备；打开任意一侧相机即可独立调试。"), content);
-    statusLabel_->setWordWrap(true);
-    statusLabel_->setStyleSheet(QStringLiteral("color: #52606d; line-height: 1.5;"));
-    rootLayout->addWidget(statusLabel_);
-
-    content->setStyleSheet(QStringLiteral(
-        "QGroupBox { font-size: 16px; font-weight: 600; color: #1f2933; }"
-        "QLabel, QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTextEdit { font-size: 15px; }"
-        "QPushButton { font-size: 15px; padding: 7px 12px; }"));
-
-    scrollArea->setWidget(content);
-
-    connect(modeSwitchButton_, &QPushButton::clicked,
-            this, &OnlinePage::switchControlPanel);
-    connect(twoAOptimizationButton_, &QPushButton::clicked, this, [this]() {
-        showPendingMessage(QStringLiteral("2A优化入口已保留在在线测量页面。"));
-    });
+    setObjectName("onlinePage");
+    auto* rootLayout = new QVBoxLayout(this);
+    rootLayout->setContentsMargins(20, 18, 20, 18);
+    auto* toolbar = new QHBoxLayout;
+    auto* title = new QLabel(QStringLiteral("在线测量"), this);
+    title->setObjectName("pageTitle"); toolbar->addWidget(title); toolbar->addStretch();
+    rootLayout->addLayout(toolbar);
+    auto* workspace = new QSplitter(Qt::Horizontal, this);
+    previewSplitter_ = new QSplitter(Qt::Vertical, workspace);
+    auto makePreview = [this](const QString& label, RoiImageView*& view) {
+        auto* box = new QGroupBox(label, previewSplitter_);
+        auto* layout = new QVBoxLayout(box);
+        view = new RoiImageView(box); view->setPlaceholderText(label); view->setAccessibleName(label); view->setSelectionEnabled(false);
+        view->setMinimumSize(220, 160); layout->addWidget(view); previewSplitter_->addWidget(box);
+    };
+    makePreview(QStringLiteral("左相机实时画面"), leftPreviewView_);
+    makePreview(QStringLiteral("右相机实时画面"), rightPreviewView_);
+    auto* controls = new QTabWidget(workspace);
+    controls->setMinimumWidth(510);
+    auto addPanel = [controls](QWidget* panel, const QString& title) {
+        auto* scroll = new QScrollArea(controls); scroll->setWidgetResizable(true); scroll->setFrameShape(QFrame::NoFrame);
+        panel->setMinimumWidth(0); scroll->setWidget(panel); controls->addTab(scroll, title);
+    };
+    addPanel(createCameraLensPanel(controls), QStringLiteral("相机与镜头"));
+    addPanel(createSerialControlPanel(controls), QStringLiteral("云台与同步器"));
+    startCaptureButton_->setObjectName("primaryButton");
+    toolbar->addWidget(startCaptureButton_); toolbar->addWidget(stopCaptureButton_);
+    workspace->addWidget(previewSplitter_); workspace->addWidget(controls);
+    workspace->setStretchFactor(0, 3); workspace->setStretchFactor(1, 2); workspace->setSizes({900, 620});
+    rootLayout->addWidget(workspace, 1);
+    rootLayout->addWidget(flowHintLabel_);
+    statusLabel_ = new QLabel(QStringLiteral("状态：请扫描并连接相机。"), this);
+    statusLabel_->setWordWrap(true); rootLayout->addWidget(statusLabel_);
 
     connect(workflow_, &OnlineWorkflow::gimbalConnectionChanged,
             this, &OnlinePage::updateGimbalConnectionUi);
@@ -365,7 +313,7 @@ QWidget *OnlinePage::createCameraLensPanel(QWidget *parent)
 
     for (QComboBox *combo : {leftCameraCombo_, rightCameraCombo_, leftLensCombo_, rightLensCombo_}) {
         combo->setMinimumHeight(36);
-        combo->setMinimumWidth(230);
+        combo->setMinimumWidth(120);
     }
 
     openLeftCameraButton_ = new QPushButton(QStringLiteral("打开左相机"), deviceBox);
@@ -381,27 +329,19 @@ QWidget *OnlinePage::createCameraLensPanel(QWidget *parent)
     auto *deviceGrid = new QGridLayout;
     deviceGrid->setHorizontalSpacing(12);
     deviceGrid->setVerticalSpacing(12);
-    deviceGrid->addWidget(new QLabel(QStringLiteral("设备位置"), deviceBox), 0, 0);
-    deviceGrid->addWidget(new QLabel(QStringLiteral("相机"), deviceBox), 0, 1);
-    deviceGrid->addWidget(new QLabel(QStringLiteral("相机操作"), deviceBox), 0, 2);
-    deviceGrid->addWidget(new QLabel(QStringLiteral("镜头"), deviceBox), 0, 3);
-    deviceGrid->addWidget(new QLabel(QStringLiteral("镜头操作"), deviceBox), 0, 4);
-    deviceGrid->addWidget(new QLabel(QStringLiteral("左侧"), deviceBox), 1, 0);
-    deviceGrid->addWidget(leftCameraCombo_, 1, 1);
-    deviceGrid->addWidget(openLeftCameraButton_, 1, 2);
-    deviceGrid->addWidget(leftLensCombo_, 1, 3);
-    deviceGrid->addWidget(openLeftLensButton_, 1, 4);
-    deviceGrid->addWidget(new QLabel(QStringLiteral("右侧"), deviceBox), 2, 0);
-    deviceGrid->addWidget(rightCameraCombo_, 2, 1);
-    deviceGrid->addWidget(openRightCameraButton_, 2, 2);
-    deviceGrid->addWidget(rightLensCombo_, 2, 3);
-    deviceGrid->addWidget(openRightLensButton_, 2, 4);
+    deviceGrid->addWidget(new QLabel(QStringLiteral("左相机"), deviceBox), 0, 0);
+    deviceGrid->addWidget(leftCameraCombo_, 0, 1); deviceGrid->addWidget(openLeftCameraButton_, 0, 2);
+    deviceGrid->addWidget(new QLabel(QStringLiteral("左镜头"), deviceBox), 1, 0);
+    deviceGrid->addWidget(leftLensCombo_, 1, 1); deviceGrid->addWidget(openLeftLensButton_, 1, 2);
+    deviceGrid->addWidget(new QLabel(QStringLiteral("右相机"), deviceBox), 2, 0);
+    deviceGrid->addWidget(rightCameraCombo_, 2, 1); deviceGrid->addWidget(openRightCameraButton_, 2, 2);
+    deviceGrid->addWidget(new QLabel(QStringLiteral("右镜头"), deviceBox), 3, 0);
+    deviceGrid->addWidget(rightLensCombo_, 3, 1); deviceGrid->addWidget(openRightLensButton_, 3, 2);
     deviceGrid->setColumnStretch(1, 1);
-    deviceGrid->setColumnStretch(3, 1);
     deviceLayout->addLayout(deviceGrid);
     pageLayout->addWidget(deviceBox);
 
-    auto *settingsLayout = new QHBoxLayout;
+    auto *settingsLayout = new QVBoxLayout;
     settingsLayout->setSpacing(20);
     pageLayout->addLayout(settingsLayout);
 
@@ -421,11 +361,10 @@ QWidget *OnlinePage::createCameraLensPanel(QWidget *parent)
     triggerLayout->addWidget(triggerModeCombo_, 1);
     parameterLayout->addLayout(triggerLayout);
 
-    auto *sideParametersLayout = new QHBoxLayout;
-    sideParametersLayout->setSpacing(14);
-    parameterLayout->addLayout(sideParametersLayout);
+    auto *sideParametersTabs = new QTabWidget(parameterBox);
+    parameterLayout->addWidget(sideParametersTabs);
 
-    auto makeSideParameters = [this, parameterBox, sideParametersLayout](
+    auto makeSideParameters = [this, parameterBox, sideParametersTabs](
                                   const QString &title,
                                   bool leftSide,
                                   QDoubleSpinBox *&exposureSpin,
@@ -524,14 +463,14 @@ QWidget *OnlinePage::createCameraLensPanel(QWidget *parent)
         initializeLayout->addWidget(focusInitializeCheck);
         initializeLayout->addWidget(irisInitializeCheck);
         initializeLayout->addStretch();
-        initializeLayout->addWidget(initializeButton);
         form->addRow(QStringLiteral("初始化选项"), initializeRow);
+        form->addRow(initializeButton);
 
         initializationLabel = new QLabel(QStringLiteral("初始化状态：镜头未连接"), sideBox);
         initializationLabel->setWordWrap(true);
         initializationLabel->setStyleSheet(QStringLiteral("color: #52606d;"));
         form->addRow(QString(), initializationLabel);
-        sideParametersLayout->addWidget(sideBox, 1);
+        sideParametersTabs->addTab(sideBox, title);
     };
 
     makeSideParameters(QStringLiteral("左设备"), true,
@@ -636,6 +575,7 @@ QWidget *OnlinePage::createCameraLensPanel(QWidget *parent)
     flowHintLabel_->setStyleSheet(QStringLiteral("color: #52606d;"));
     flowLayout->addWidget(flowHintLabel_);
     settingsLayout->addWidget(flowBox);
+    flowBox->hide();
 
 
     connect(chooseLeftPathButton_, &QPushButton::clicked, this, [this]() {
@@ -694,8 +634,8 @@ QWidget *OnlinePage::createSerialControlPanel(QWidget *parent)
 
     gimbalPortCombo_ = new QComboBox(connectionBox);
     synchronizerPortCombo_ = new QComboBox(connectionBox);
-    gimbalPortCombo_->setMinimumWidth(210);
-    synchronizerPortCombo_->setMinimumWidth(210);
+    gimbalPortCombo_->setMinimumWidth(120);
+    synchronizerPortCombo_->setMinimumWidth(120);
 
     gimbalConnectButton_ = new QPushButton(QStringLiteral("连接云台"), connectionBox);
     synchronizerConnectButton_ = new QPushButton(QStringLiteral("连接同步器"), connectionBox);
@@ -707,21 +647,21 @@ QWidget *OnlinePage::createSerialControlPanel(QWidget *parent)
     connectionGrid->addWidget(new QLabel(QStringLiteral("云台（9600 / 8N1）"), connectionBox), 0, 0);
     connectionGrid->addWidget(gimbalPortCombo_, 0, 1);
     connectionGrid->addWidget(gimbalConnectButton_, 0, 2);
-    connectionGrid->addWidget(gimbalConnectionLabel_, 0, 3);
-    connectionGrid->addWidget(new QLabel(QStringLiteral("同步器（115200 / 8N1）"), connectionBox), 1, 0);
-    connectionGrid->addWidget(synchronizerPortCombo_, 1, 1);
-    connectionGrid->addWidget(synchronizerConnectButton_, 1, 2);
-    connectionGrid->addWidget(synchronizerConnectionLabel_, 1, 3);
-    connectionGrid->addWidget(refreshPortsButton, 0, 4, 2, 1);
+    connectionGrid->addWidget(gimbalConnectionLabel_, 1, 1, 1, 2);
+    connectionGrid->addWidget(new QLabel(QStringLiteral("同步器（115200 / 8N1）"), connectionBox), 2, 0);
+    connectionGrid->addWidget(synchronizerPortCombo_, 2, 1);
+    connectionGrid->addWidget(synchronizerConnectButton_, 2, 2);
+    connectionGrid->addWidget(synchronizerConnectionLabel_, 3, 1, 1, 2);
+    connectionGrid->addWidget(refreshPortsButton, 4, 0, 1, 3);
     connectionGrid->setColumnStretch(1, 1);
     pageLayout->addWidget(connectionBox);
 
-    auto *hardwareLayout = new QHBoxLayout;
+    auto *hardwareLayout = new QVBoxLayout;
     hardwareLayout->setSpacing(20);
     pageLayout->addLayout(hardwareLayout);
 
     auto *gimbalBox = new QGroupBox(QStringLiteral("云台调整（Pelco-D）"), page);
-    auto *gimbalLayout = new QHBoxLayout(gimbalBox);
+    auto *gimbalLayout = new QVBoxLayout(gimbalBox);
     gimbalLayout->setContentsMargins(16, 20, 16, 16);
     gimbalLayout->setSpacing(18);
 
@@ -1288,7 +1228,7 @@ void OnlinePage::updateCameraConnectionUi()
     const auto triggerMode = static_cast<OnlineWorkflow::TriggerMode>(
         triggerModeCombo_->currentData().toInt());
 
-    modeSwitchButton_->setEnabled(true);
+
     leftCameraCombo_->setEnabled(!leftOpen && !anyCapturing);
     rightCameraCombo_->setEnabled(!rightOpen && !anyCapturing);
     leftLensCombo_->setEnabled(!leftLensOpen && !anyCapturing);
@@ -1513,9 +1453,16 @@ void OnlinePage::updatePreview(RoiImageView *view, const QImage &image, const QS
     view->setImage(QPixmap::fromImage(image));
 }
 
+void OnlinePage::hideEvent(QHideEvent* event)
+{
+    if (!event->spontaneous()) workflow_->disconnectAll();
+    QWidget::hideEvent(event);
+}
+
 void OnlinePage::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
+    if (previewSplitter_) previewSplitter_->setOrientation(width() >= 1650 ? Qt::Horizontal : Qt::Vertical);
 }
 
 void OnlinePage::showPendingMessage(const QString &message)
@@ -1523,25 +1470,7 @@ void OnlinePage::showPendingMessage(const QString &message)
     statusLabel_->setText(QStringLiteral("状态：") + message);
 }
 
-void OnlinePage::switchControlPanel()
-{
-    const bool showSerialPanel = controlStack_->currentIndex() == 0;
-    controlStack_->setCurrentIndex(showSerialPanel ? 1 : 0);
 
-    if (showSerialPanel) {
-        modeLabel_->setText(QStringLiteral("当前调整：同步器和云台"));
-        modeSwitchButton_->setText(QStringLiteral("切换到：相机和镜头"));
-        showPendingMessage(QStringLiteral("已切换到同步器和云台调整。"));
-    } else {
-        // 离开云台页面时主动停止运动，但保留串口连接，方便再次切回继续调整。
-        if (workflow_->isGimbalConnected()) {
-            workflow_->stopGimbal();
-        }
-        modeLabel_->setText(QStringLiteral("当前调整：相机和镜头"));
-        modeSwitchButton_->setText(QStringLiteral("切换到：同步器和云台"));
-        showPendingMessage(QStringLiteral("已切换到相机和镜头调整。"));
-    }
-}
 
 void OnlinePage::refreshSerialPorts()
 {

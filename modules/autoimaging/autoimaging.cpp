@@ -100,6 +100,37 @@ std::pair<int, int> normalizeBounds(int left, int right)
 
 } // namespace
 
+bool validateOptimizationParameters(const OptimizationParameters& p)
+{
+    if (!std::isfinite(p.ae.exposureMinUs) || !std::isfinite(p.ae.exposureMaxUs)
+        || !std::isfinite(p.ae.gamma) || p.ae.exposureMinUs <= 0
+        || p.ae.exposureMaxUs < p.ae.exposureMinUs || p.ae.gamma <= 0
+        || p.ae.irisOpen < 0 || p.ae.irisClosed > 656 || p.ae.irisClosed < p.ae.irisOpen
+        || p.shortAnchor < 0 || p.shortAnchor >= p.teleAnchor
+        || p.teleAnchor < 0 || p.teleAnchor >= 13
+        || p.roiPaddingPixels < 0 || p.roiPaddingPixels > 10000
+        || !std::isfinite(p.roiPaddingRatio) || p.roiPaddingRatio < 0 || p.roiPaddingRatio > 5 || p.fineWindow < 1
+        || p.freshFrames < 1 || p.frameTimeoutMs < 100) return false;
+    for (const auto& entry : p.af) if (entry.zoom < 3835 || entry.zoom > 7235 || entry.focus < 3007 || entry.focus > 9207) return false;
+    return true;
+}
+
+IntegerSearchResult searchWithRoiRestart(bool fibonacci, int left, int right,
+    const IntegerEvaluator& evaluator, const std::function<void()>& restarted)
+{
+    bool didRestart = false;
+    for (;;) {
+        try {
+            return fibonacci ? fibonacciSearchMax(left, right, evaluator)
+                             : goldenSectionSearchMax(left, right, evaluator);
+        } catch (const ScoreDomainChanged&) {
+            if (didRestart) throw std::runtime_error("ROI score domain changed more than once");
+            didRestart = true;
+            restarted();
+        }
+    }
+}
+
 std::vector<AeEntry> generateAeTable(const AeTableParameters &parameters)
 {
     if (parameters.irisClosed < parameters.irisOpen) {

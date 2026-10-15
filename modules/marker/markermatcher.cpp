@@ -381,6 +381,12 @@ double MarkerTypeCostParameters::cost(EllipseMarkerType first,
     return std::numeric_limits<double>::infinity();
 }
 
+bool validateMarkerMatchParameters(const MarkerMatchParameters& parameters, std::string* errorMessage)
+{
+    std::string message;
+    return validateParameters(parameters, errorMessage ? errorMessage : &message);
+}
+
 MarkerMatchResult matchMarkerPoints(
     const std::vector<MarkerMatchPoint>& sourcePoints,
     const std::vector<MarkerMatchPoint>& targetPoints,

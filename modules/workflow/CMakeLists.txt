@@ -3,6 +3,7 @@
 # =====================================================
 
 add_library(workflow STATIC
+    algorithmsettings.h
     offlineworkflow.h
     offlineworkflow.cpp
     onlineworkflow.h

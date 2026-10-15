@@ -1,4 +1,7 @@
 #include "offlinepage.h"
+#include "algorithmparameterpanel.h"
+#include <QSplitter>
+#include <QTabWidget>
 
 #include "roiimageview.h"
 
@@ -163,10 +166,11 @@ OfflinePage::OfflinePage(QWidget *parent)
     outerLayout->addWidget(scrollArea);
 
     auto *content = new QWidget(scrollArea);
-    content->setMinimumWidth(1520);
+    content->setMinimumWidth(0);
+    content->setObjectName("pageSurface");
 
     auto *rootLayout = new QVBoxLayout(content);
-    rootLayout->setContentsMargins(40, 32, 40, 28);
+    rootLayout->setContentsMargins(20, 18, 20, 18);
     rootLayout->setSpacing(16);
 
     auto *title = new QLabel("离线测量", content);
@@ -210,19 +214,18 @@ OfflinePage::OfflinePage(QWidget *parent)
     calibrationLayout->addWidget(selectCalibrationButton);
     rootLayout->addLayout(calibrationLayout);
 
-    auto *contentLayout = new QHBoxLayout;
-    contentLayout->setSpacing(20);
-    rootLayout->addLayout(contentLayout, 1);
+    auto *contentLayout = new QSplitter(Qt::Horizontal, content);
+    rootLayout->addWidget(contentLayout, 1);
 
     auto *controlBox = new QGroupBox("数据与流程", content);
-    controlBox->setMinimumWidth(360);
-    controlBox->setMaximumWidth(420);
+    controlBox->setMinimumWidth(180);
+    controlBox->setMaximumWidth(300);
     auto *controlLayout = new QVBoxLayout(controlBox);
     controlLayout->setContentsMargins(16, 20, 16, 16);
     controlLayout->setSpacing(12);
 
     imagePairList_ = new QListWidget(controlBox);
-    imagePairList_->setMinimumHeight(260);
+    imagePairList_->setMinimumHeight(100);
     imagePairList_->setUniformItemSizes(true);
     controlLayout->addWidget(new QLabel("图片组", controlBox));
     controlLayout->addWidget(imagePairList_);
@@ -231,6 +234,7 @@ OfflinePage::OfflinePage(QWidget *parent)
     selectRoiButton_ = new QPushButton("手动选取ROI", controlBox);
     detectSingleButton_ = new QPushButton("检测单组图片", controlBox);
     detectAllButton_ = new QPushButton("检测全部图片", controlBox);
+    detectAllButton_->setObjectName("primaryButton");
     reconstructButton_ = new QPushButton("计算三维位移", controlBox);
     exportButton_ = new QPushButton("导出报告 CSV", controlBox);
 
@@ -255,7 +259,10 @@ OfflinePage::OfflinePage(QWidget *parent)
     hint->setStyleSheet("color: #52606d; line-height: 1.5;");
     controlLayout->addWidget(hint);
 
-    contentLayout->addWidget(controlBox);
+    auto* dataScroll = new QScrollArea(contentLayout);
+    dataScroll->setWidgetResizable(true); dataScroll->setFrameShape(QFrame::NoFrame);
+    dataScroll->setWidget(controlBox); dataScroll->setMinimumWidth(200);
+    contentLayout->addWidget(dataScroll);
 
     auto *imageBox = new QGroupBox("原始图像预览", content);
     auto *imageLayout = new QVBoxLayout(imageBox);
@@ -274,11 +281,24 @@ OfflinePage::OfflinePage(QWidget *parent)
     imageLayout->addLayout(imageToolbar);
 
     currentImageView_ = new RoiImageView(imageBox);
-    currentImageView_->setMinimumSize(760, 560);
+    currentImageView_->setMinimumSize(240, 140);
     currentImageView_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     imageLayout->addWidget(currentImageView_, 1);
 
-    contentLayout->addWidget(imageBox, 3);
+    auto* measurementViews = new QSplitter(Qt::Vertical, contentLayout);
+    measurementViews->addWidget(imageBox);
+    contentLayout->addWidget(measurementViews);
+    parameters_ = new AlgorithmParameterPanel(contentLayout);
+    parameters_->setMinimumWidth(320);
+    contentLayout->addWidget(parameters_);
+    contentLayout->setStretchFactor(0, 0); contentLayout->setStretchFactor(1, 3); contentLayout->setStretchFactor(2, 1);
+    contentLayout->setSizes({220, 760, 340});
+    auto* reports = new QTabWidget(measurementViews);
+    reports->setMinimumHeight(190);
+    measurementViews->addWidget(reports);
+    measurementViews->setStretchFactor(0, 3); measurementViews->setStretchFactor(1, 2);
+    measurementViews->setSizes({440, 250});
+
 
     // 位移报告横跨页面全宽：第一列固定为标志点编号，后续每一列是一帧。
     // 帧数较多时表格出现水平滚动条，用户可以左右拖动查看完整时序。
@@ -299,13 +319,14 @@ OfflinePage::OfflinePage(QWidget *parent)
     resultTable_->verticalHeader()->setVisible(false);
     resultTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     resultTable_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
-    resultTable_->setMinimumHeight(250);
+    resultTable_->setMinimumHeight(100);
     resultLayout->addWidget(resultTable_);
 
     // 三张汇总图分别显示 X/Y/Z 位移。每条折线对应一个标志点，
     // 同一编号在三张图中颜色保持一致。
-    auto *chartLayout = new QHBoxLayout;
-    chartLayout->setSpacing(12);
+    auto* chartPage = new QTabWidget(reports);
+    chartPage->setDocumentMode(true);
+    int chartComponent = 0;
     xDisplacementChartView_ =
         new QtCharts::QChartView(new QtCharts::QChart, resultBox);
     yDisplacementChartView_ =
@@ -315,11 +336,11 @@ OfflinePage::OfflinePage(QWidget *parent)
     for (QtCharts::QChartView *chartView :
          {xDisplacementChartView_, yDisplacementChartView_, zDisplacementChartView_}) {
         chartView->setRenderHint(QPainter::Antialiasing);
-        chartView->setMinimumSize(420, 300);
-        chartLayout->addWidget(chartView, 1);
+        chartView->setMinimumSize(120, 120);
+        chartPage->addTab(chartView, QStringList{QStringLiteral("X 方向"), QStringLiteral("Y 方向"), QStringLiteral("Z 方向")}[chartComponent++]);
     }
-    resultLayout->addLayout(chartLayout);
-    rootLayout->addWidget(resultBox);
+    reports->addTab(resultBox, QStringLiteral("位移数据"));
+    reports->addTab(chartPage, QStringLiteral("位移曲线"));
 
     // 振动报告必须在位移计算之后由用户主动触发。这里展示的振幅是参考
     // vibcalulate.cpp 定义的 PCA RMS 振幅，不与峰峰值混用。
@@ -352,20 +373,22 @@ OfflinePage::OfflinePage(QWidget *parent)
     vibrationTable_->setMinimumHeight(110);
     vibrationTable_->setMaximumHeight(150);
     vibrationLayout->addWidget(vibrationTable_);
-    rootLayout->addWidget(vibrationBox);
+    reports->addTab(vibrationBox, QStringLiteral("PCA 振幅"));
 
     logBox_ = new QTextEdit(content);
     logBox_->setReadOnly(true);
     logBox_->setMinimumHeight(150);
     logBox_->setMaximumHeight(220);
-    rootLayout->addWidget(logBox_);
+    reports->addTab(logBox_, QStringLiteral("运行日志"));
 
-    content->setStyleSheet(
-        "QGroupBox { font-size: 16px; font-weight: 600; color: #1f2933; }"
-        "QLabel, QLineEdit, QListWidget, QTextEdit, QTableWidget { font-size: 15px; }"
-        "QPushButton { font-size: 15px; padding: 7px 12px; }");
 
     scrollArea->setWidget(content);
+    workflow_.setAlgorithmSettings(parameters_->settings());
+    connect(parameters_, &AlgorithmParameterPanel::settingsApplied, this, [this] {
+        const auto result = workflow_.setAlgorithmSettings(parameters_->settings());
+        summaryLabel_->setText(result.message); appendLog(result.message);
+        refreshResultTable(); refreshDisplacementCharts(); refreshVibrationReport(); updateActionState();
+    });
 
     connect(selectFolderButton, &QPushButton::clicked, this, &OfflinePage::chooseDataDirectory);
     connect(selectCalibrationButton, &QPushButton::clicked, this, &OfflinePage::chooseCalibrationFile);

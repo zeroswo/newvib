@@ -29,164 +29,10 @@ constexpr double kRadiansToDegrees = 180.0 / kPi;
 // 极角覆盖、椭圆质量和同心配对参数。三组过滤按本文件顶部流程依次生效。
 // ============================================================================
 
-// ---- E. 拼接后极角覆盖过滤参数 ---------------------------------------------
-struct PolarCoverageConfig {
-    // 以点集算术重心为极点，相邻轮廓点允许的最大极角跨度。
-    // 当前为 30°；调小更严格地拒绝大缺口，调大允许更宽的断边。范围：(0,pi]。
-    double maxAdjacentPolarSpanRadians;
-
-    // 相邻极角带符号最短差的累计绝对值必须严格大于本值。
-    // 当前为 220°；调大要求覆盖更接近整周，调小会允许更短圆弧。范围：(0,2pi]。
-    double minAccumulatedPolarAngleRadians;
-};
-
-constexpr PolarCoverageConfig kPolarCoverageConfig = {
-    30.0 * kDegreesToRadians,       // maxAdjacentPolarSpanRadians
-    220.0 * kDegreesToRadians       // minAccumulatedPolarAngleRadians
-};
-static_assert(
-    kPolarCoverageConfig.maxAdjacentPolarSpanRadians > 0.0 &&
-        kPolarCoverageConfig.maxAdjacentPolarSpanRadians <= kPi &&
-        kPolarCoverageConfig.minAccumulatedPolarAngleRadians > 0.0 &&
-        kPolarCoverageConfig.minAccumulatedPolarAngleRadians <= 2.0 * kPi,
-    "Polar coverage parameters are outside their valid ranges.");
-
-// ---- F. 单椭圆拟合与质量过滤参数 -------------------------------------------
-struct FitEllipseFilterConfig {
-    // 最小拟合点数。调大可排除不稳定短轮廓，调小会增加退化拟合；>=5。
-    int minPoints;
-
-    // 允许的最小短半轴，单位为像素。当前对应最小直径约 30 px。
-    // 调大过滤小目标，调小允许更小目标；必须 >0。
-    double minSemiAxis;
-
-    // 允许的最大长半轴，单位为像素。当前对应最大直径约 500 px。
-    // 调小过滤大目标，调大允许更大目标；必须 > minSemiAxis。
-    double maxSemiAxis;
-
-    // 最大长短半轴比 major/minor。1 表示圆；调大允许更扁的椭圆，
-    // 调小更接近圆形；有效范围：>=1。
-    double maxAspectRatio;
-
-    // MAD 自适应内点阈值下限，单位为像素。
-    // 调大可容忍更多轮廓偏差，调小对清晰轮廓更严格；必须 >=0。
-    double residualThresholdFloor;
-
-    // MAD 自适应内点阈值上限，单位为像素。
-    // 调大允许劣质轮廓自行放宽阈值，调小更保守；应 >= floor。
-    double residualThresholdCeiling;
-
-    // 自适应阈值 median + multiplier*robustSigma 中的尺度倍数。
-    // 调大提高内点召回，调小收紧内点；必须 >=0。
-    double residualMadMultiplier;
-
-    // 残差中位数允许上限，单位为像素。调小提高典型拟合质量要求。
-    double maxMedianResidual;
-
-    // 残差 P90 允许上限，单位为像素。调小会更强地拒绝局部坏点。
-    double maxP90Residual;
-
-    // 内点数/轮廓点数的最低比例。调大更严格；范围：[0,1]。
-    double minInlierRatio;
-
-    // 中位数使用的分位点。0.50 是统计定义，一般不应修改。
-    double medianPercentile;
-
-    // 尾部残差使用的分位点。当前 0.90 与 maxP90Residual 和日志 P90 对应；
-    // 若修改，需同时重命名指标和日志，避免语义误导。
-    double p90ResidualPercentile;
-
-    // MAD 转高斯标准差的常用系数 1.4826，属于统计定义而非业务阈值。
-    double madToGaussianSigmaScale;
-};
-
-constexpr FitEllipseFilterConfig kFitEllipseFilter = {
-    20,      // minPoints
-    10.0,    // minSemiAxis
-    300.0,   // maxSemiAxis
-    1.5,     // maxAspectRatio
-    1.0,     // residualThresholdFloor
-    3.0,     // residualThresholdCeiling
-    3.0,     // residualMadMultiplier
-    1.5,     // maxMedianResidual
-    3.0,     // maxP90Residual
-    0.85,    // minInlierRatio
-    0.50,    // medianPercentile
-    0.90,    // p90ResidualPercentile
-    1.4826   // madToGaussianSigmaScale
-};
-static_assert(
-    kFitEllipseFilter.minPoints >= 5 &&
-        kFitEllipseFilter.minSemiAxis > 0.0 &&
-        kFitEllipseFilter.maxSemiAxis >
-            kFitEllipseFilter.minSemiAxis &&
-        kFitEllipseFilter.maxAspectRatio >= 1.0 &&
-        kFitEllipseFilter.residualThresholdFloor >= 0.0 &&
-        kFitEllipseFilter.residualThresholdCeiling >=
-            kFitEllipseFilter.residualThresholdFloor &&
-        kFitEllipseFilter.residualMadMultiplier >= 0.0 &&
-        kFitEllipseFilter.maxMedianResidual >= 0.0 &&
-        kFitEllipseFilter.maxP90Residual >= 0.0 &&
-        kFitEllipseFilter.minInlierRatio >= 0.0 &&
-        kFitEllipseFilter.minInlierRatio <= 1.0 &&
-        kFitEllipseFilter.medianPercentile >= 0.0 &&
-        kFitEllipseFilter.medianPercentile <= 1.0 &&
-        kFitEllipseFilter.p90ResidualPercentile >= 0.0 &&
-        kFitEllipseFilter.p90ResidualPercentile <= 1.0 &&
-        kFitEllipseFilter.madToGaussianSigmaScale > 0.0,
-    "Ellipse filter parameters are outside their valid ranges.");
-
-// ---- G. 同心椭圆配对与中心融合参数 -----------------------------------------
-struct ConcentricPairConfig {
-    // 小目标仍允许的最小圆心距离，单位为像素。
-    // 调大提高同心配对召回，但可能把相邻非同心椭圆配在一起；可以为 0，
-    // 但不能与 centerDistanceToMinorAxis 同时为 0，否则归一化代价会除零。
-    double minCenterDistanceThreshold;
-
-    // 自适应圆心距离相对外圈短半轴的比例。
-    // 最终阈值=max(固定下限, 外圈短半轴×本比例)；调大对大目标更宽松。
-    double centerDistanceToMinorAxis;
-
-    // 内外椭圆长短轴比允许的最大相对误差。调大允许形状差异更大；
-    // 调小要求投影形状更一致。它还用作消歧代价分母，范围：(0,1]。
-    double maxAspectRatioRelativeError;
-
-    // 融合圆心权重 pointCount/max(medianResidual,floor) 的残差下限，像素。
-    // 调小会放大近零残差候选的权重，调大使点数作用更突出；必须 >0。
-    double residualWeightFloor;
-
-    // 多个合法配对消歧时，归一化圆心距离项的权重。
-    // 与 aspectCostWeight 只看相对比例；两者应非负且不能同时为 0。
-    double centerCostWeight;
-
-    // 多个合法配对消歧时，归一化轴比误差项的权重。
-    double aspectCostWeight;
-};
-
-constexpr ConcentricPairConfig kConcentricPairConfig = {
-    2.0,   // minCenterDistanceThreshold
-    0.1,  // centerDistanceToMinorAxis
-    0.2,  // maxAspectRatioRelativeError
-    0.10,  // residualWeightFloor
-    1.0,   // centerCostWeight；保持原中心项等权
-    1.0    // aspectCostWeight；保持原轴比项等权
-};
-static_assert(
-    kConcentricPairConfig.minCenterDistanceThreshold >= 0.0 &&
-        kConcentricPairConfig.centerDistanceToMinorAxis >= 0.0 &&
-        kConcentricPairConfig.minCenterDistanceThreshold +
-                kConcentricPairConfig.centerDistanceToMinorAxis >
-            0.0 &&
-        kConcentricPairConfig.maxAspectRatioRelativeError > 0.0 &&
-        kConcentricPairConfig.maxAspectRatioRelativeError <= 1.0 &&
-        kConcentricPairConfig.residualWeightFloor > 0.0 &&
-        kConcentricPairConfig.centerCostWeight >= 0.0 &&
-        kConcentricPairConfig.aspectCostWeight >= 0.0 &&
-        kConcentricPairConfig.centerCostWeight +
-                kConcentricPairConfig.aspectCostWeight >
-            0.0,
-    "Concentric pair parameters are outside their valid ranges.");
-
+// Statistical definitions remain fixed; all business thresholds are runtime inputs.
+constexpr double kMedianPercentile = 0.50;
+constexpr double kP90Percentile = 0.90;
+constexpr double kMadToGaussianSigmaScale = 1.4826;
 
 // ---- H. 内部数值容差 -------------------------------------------------------
 // 这些值用于避免除零、退化向量和近零面积导致的数值不稳定，不是业务目标
@@ -268,7 +114,7 @@ PolarCoverageStats calculatePolarCoverageStats(
     int begin,
     int end,
     bool closed,
-    ArcDirection expectedDirection)
+    ArcDirection expectedDirection, const FindCircleParameters& parameters)
 {
     PolarCoverageStats stats;
     stats.originalPointCount = std::max(0, end - begin);
@@ -344,7 +190,7 @@ PolarCoverageStats calculatePolarCoverageStats(
             stats.maxAdjacentPolarSpanRadians, std::abs(span));
         ++stats.evaluatedSpanCount;
         if (std::abs(span) -
-                kPolarCoverageConfig.maxAdjacentPolarSpanRadians >
+                (parameters.maxAdjacentPolarSpanDegrees * kDegreesToRadians) >
             kNumericalTolerance.genericZeroEpsilon) {
             stats.adjacentSpansValid = false;
         }
@@ -367,7 +213,7 @@ PolarCoverageStats calculatePolarCoverageStats(
         stats.geometryValid && stats.finiteResult &&
         stats.adjacentSpansValid && stats.directionConsistent &&
         std::abs(stats.accumulatedPolarAngleRadians) >
-            kPolarCoverageConfig.minAccumulatedPolarAngleRadians;
+            (parameters.minAccumulatedPolarAngleDegrees * kDegreesToRadians);
     return stats;
 }
 
@@ -421,12 +267,12 @@ bool inlierBoundsContained(const EllipseCandidate& inner,
            inner.maxInlierY < outer.maxInlierY;
 }
 
-double candidateCenterWeight(const EllipseCandidate& candidate)
+double candidateCenterWeight(const EllipseCandidate& candidate, const FindCircleParameters& parameters)
 {
     // 点越多、典型残差越小，拟合中心的权重越高。
     // 残差设置下限，避免接近零的数值残差产生不受控的大权重。
     const double residual = std::max(candidate.medianResidual,
-                                     kConcentricPairConfig.residualWeightFloor);
+                                     parameters.residualWeightFloor);
     return static_cast<double>(candidate.numPoints) / residual;
 }
 
@@ -479,6 +325,7 @@ int fitellipseImpl(double* xpos,
                    int roiy,
                    const FindCircleRunOptions& options)
 {
+    const auto& parameters = options.parameters;
     const auto fitTotalStart = FindCircleClock::now();
     std::ostream& detailLog = detailLogStream(options.verboseLogs);
     static int debug_frame_id = 0;
@@ -607,7 +454,7 @@ int fitellipseImpl(double* xpos,
 
         // 3.1 检查候选点集。
         // minPoints 只保证拟合安全，不再把点数多少作为目标轮廓的主要依据。
-        if (numPoints < kFitEllipseFilter.minPoints) {
+        if (numPoints < parameters.minPoints) {
             detailLog << "[fitellipse] frame=" << frame_id
                       << " contour=" << i
                       << " points=" << numPoints
@@ -656,7 +503,7 @@ int fitellipseImpl(double* xpos,
         const PolarCoverageStats polarCoverage =
             calculatePolarCoverageStats(
                 xpos, ypos, curve_limits[i], curve_limits[i + 1],
-                closed, expectedDirection);
+                closed, expectedDirection, parameters);
         if (!polarCoverage.passes) {
             ++polarCoverageRejectedContours;
             const char* reason =
@@ -688,8 +535,7 @@ int fitellipseImpl(double* xpos,
                              polarCoverage.accumulatedPolarAngleRadians) *
                              kRadiansToDegrees
                       << " minAccumulatedPolarDeg="
-                      << kPolarCoverageConfig.
-                             minAccumulatedPolarAngleRadians *
+                      << (parameters.minAccumulatedPolarAngleDegrees * kDegreesToRadians) *
                              kRadiansToDegrees
                       << " evaluatedSpans="
                       << polarCoverage.evaluatedSpanCount
@@ -697,8 +543,7 @@ int fitellipseImpl(double* xpos,
                       << polarCoverage.maxAdjacentPolarSpanRadians *
                              kRadiansToDegrees
                       << " maxAllowedPolarSpanDeg="
-                      << kPolarCoverageConfig.
-                             maxAdjacentPolarSpanRadians *
+                      << (parameters.maxAdjacentPolarSpanDegrees * kDegreesToRadians) *
                              kRadiansToDegrees
                       << " result=REJECT reason=" << reason
                       << std::endl;
@@ -724,8 +569,7 @@ int fitellipseImpl(double* xpos,
                          polarCoverage.accumulatedPolarAngleRadians) *
                          kRadiansToDegrees
                   << " minAccumulatedPolarDeg="
-                  << kPolarCoverageConfig.
-                         minAccumulatedPolarAngleRadians *
+                  << (parameters.minAccumulatedPolarAngleDegrees * kDegreesToRadians) *
                          kRadiansToDegrees
                   << " evaluatedSpans="
                   << polarCoverage.evaluatedSpanCount
@@ -733,7 +577,7 @@ int fitellipseImpl(double* xpos,
                   << polarCoverage.maxAdjacentPolarSpanRadians *
                          kRadiansToDegrees
                   << " maxAllowedPolarSpanDeg="
-                  << kPolarCoverageConfig.maxAdjacentPolarSpanRadians *
+                  << (parameters.maxAdjacentPolarSpanDegrees * kDegreesToRadians) *
                          kRadiansToDegrees
                   << " result=PASS" << std::endl;
 
@@ -829,8 +673,8 @@ int fitellipseImpl(double* xpos,
         const double majorAxis = std::max(el_a, el_b);
         const double minorAxis = std::min(el_a, el_b);
         const double aspectRatio = majorAxis / minorAxis;
-        if (minorAxis < kFitEllipseFilter.minSemiAxis ||
-            majorAxis > kFitEllipseFilter.maxSemiAxis) {
+        if (minorAxis < parameters.minSemiAxis ||
+            majorAxis > parameters.maxSemiAxis) {
             detailLog << "[fitellipse] frame=" << frame_id
                       << " contour=" << i
                       << " points=" << numPoints
@@ -838,7 +682,7 @@ int fitellipseImpl(double* xpos,
                       << " result=REJECT reason=SIZE_OUT_OF_RANGE" << std::endl;
             rejectedContours++; continue;
         }
-        if (aspectRatio > kFitEllipseFilter.maxAspectRatio) {
+        if (aspectRatio > parameters.maxAspectRatio) {
             detailLog << "[fitellipse] frame=" << frame_id
                       << " contour=" << i
                       << " points=" << numPoints
@@ -884,9 +728,9 @@ int fitellipseImpl(double* xpos,
         std::vector<double> sortedResiduals = residuals;
         std::sort(sortedResiduals.begin(), sortedResiduals.end());
         const double medianResidual = percentileFromSorted(
-            sortedResiduals, kFitEllipseFilter.medianPercentile);
+            sortedResiduals, kMedianPercentile);
         const double p90Residual = percentileFromSorted(
-            sortedResiduals, kFitEllipseFilter.p90ResidualPercentile);
+            sortedResiduals, kP90Percentile);
 
         // 6.2 使用 MAD 估计残差的鲁棒尺度。
         // robustSigma = 1.4826 * MAD，在高斯噪声下近似普通标准差，
@@ -898,17 +742,17 @@ int fitellipseImpl(double* xpos,
         }
         std::sort(absoluteDeviations.begin(), absoluteDeviations.end());
         const double mad = percentileFromSorted(
-            absoluteDeviations, kFitEllipseFilter.medianPercentile);
+            absoluteDeviations, kMedianPercentile);
         const double robustSigma =
-            kFitEllipseFilter.madToGaussianSigmaScale * mad;
+            kMadToGaussianSigmaScale * mad;
 
         // 将自适应阈值限制在下限和上限之间。
         // 下限避免对清晰轮廓过度过滤，上限防止劣质轮廓把自身阈值无限放宽。
         const double adaptiveThreshold = std::max(
-            kFitEllipseFilter.residualThresholdFloor,
-            std::min(kFitEllipseFilter.residualThresholdCeiling,
+            parameters.residualThresholdFloor,
+            std::min(parameters.residualThresholdCeiling,
                      medianResidual +
-                         kFitEllipseFilter.residualMadMultiplier * robustSigma));
+                         parameters.residualMadMultiplier * robustSigma));
 
         // 保留每个内点与原轮廓坐标的对应关系，并计算后续包含判断需要的
         // 上、下、左、右内点极值。
@@ -935,12 +779,12 @@ int fitellipseImpl(double* xpos,
         // ---------- 7. 执行残差质量联合验收 ----------
         // 任一指标不合格都拒绝，并输出最先触发的原因，便于区分中位数、
         // 尾部误差和内点比例导致的失败。
-        if (medianResidual > kFitEllipseFilter.maxMedianResidual ||
-            p90Residual > kFitEllipseFilter.maxP90Residual ||
-            inlierRatio < kFitEllipseFilter.minInlierRatio) {
-            const char* reason = medianResidual > kFitEllipseFilter.maxMedianResidual
+        if (medianResidual > parameters.maxMedianResidual ||
+            p90Residual > parameters.maxP90Residual ||
+            inlierRatio < parameters.minInlierRatio) {
+            const char* reason = medianResidual > parameters.maxMedianResidual
                                      ? "MEDIAN_RESIDUAL"
-                                 : p90Residual > kFitEllipseFilter.maxP90Residual
+                                 : p90Residual > parameters.maxP90Residual
                                      ? "P90_RESIDUAL"
                                      : "LOW_INLIER_RATIO";
             detailLog << "[fitellipse] frame=" << frame_id
@@ -1031,8 +875,8 @@ int fitellipseImpl(double* xpos,
             const double dy = inner.centerY - outer.centerY;
             const double centerDistance = std::sqrt(dx * dx + dy * dy);
             const double centerDistanceThreshold = std::max(
-                kConcentricPairConfig.minCenterDistanceThreshold,
-                outer.minorAxis * kConcentricPairConfig.centerDistanceToMinorAxis);
+                parameters.minCenterDistanceThreshold,
+                outer.minorAxis * parameters.centerDistanceToMinorAxis);
             const bool centerMatched = centerDistance <= centerDistanceThreshold;
 
             const double innerAspectRatio = candidateAspectRatio(inner);
@@ -1041,7 +885,7 @@ int fitellipseImpl(double* xpos,
                 std::abs(innerAspectRatio - outerAspectRatio) /
                 std::max(innerAspectRatio, outerAspectRatio);
             const bool aspectMatched = aspectRatioRelativeError <=
-                                       kConcentricPairConfig.maxAspectRatioRelativeError;
+                                       parameters.maxAspectRatioRelativeError;
             const bool boundsContained = inlierBoundsContained(inner, outer);
             const bool oppositeDirection =
                 (inner.direction == ArcDirection::Clockwise &&
@@ -1099,11 +943,11 @@ int fitellipseImpl(double* xpos,
             pair.outerCandidateIndex = outerIndex;
             // matchingCost 只用于多个合法配对之间的一对一消歧，不是置信度。
             pair.matchingCost =
-                kConcentricPairConfig.centerCostWeight *
+                parameters.centerCostWeight *
                     centerDistance / centerDistanceThreshold +
-                kConcentricPairConfig.aspectCostWeight *
+                parameters.aspectCostWeight *
                     aspectRatioRelativeError /
-                    kConcentricPairConfig.maxAspectRatioRelativeError;
+                    parameters.maxAspectRatioRelativeError;
             candidatePairs.push_back(pair);
         }
     }
@@ -1133,8 +977,8 @@ int fitellipseImpl(double* xpos,
 
         const EllipseCandidate& inner = candidates[pair.innerCandidateIndex];
         const EllipseCandidate& outer = candidates[pair.outerCandidateIndex];
-        const double innerWeight = candidateCenterWeight(inner);
-        const double outerWeight = candidateCenterWeight(outer);
+        const double innerWeight = candidateCenterWeight(inner, parameters);
+        const double outerWeight = candidateCenterWeight(outer, parameters);
         const double totalWeight = innerWeight + outerWeight;
 
         MarkerResult result;

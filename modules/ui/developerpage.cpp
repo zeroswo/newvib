@@ -1,6 +1,8 @@
 #include "developerpage.h"
 
-#include "autoimagingtestwidget.h"
+#include "algorithmparameterpanel.h"
+#include <QSplitter>
+#include <QTabWidget>
 #include "cameracontroller.h"
 #include "findcircle.h"
 #include "markermatcher.h"
@@ -106,7 +108,7 @@ QLabel *createPreviewLabel(QWidget *parent)
 {
     // 统一创建预览图控件：灰色背景、固定最小高度、图片居中显示。
     auto *label = new ZoomablePreviewLabel(parent);
-    label->setMinimumSize(360, 260);
+    label->setMinimumSize(220, 180);
     label->setAlignment(Qt::AlignCenter);
     label->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     label->setStyleSheet("background: #eef2f7; color: #52606d; border: 1px solid #cbd5e1;");
@@ -214,15 +216,28 @@ DeveloperPage::DeveloperPage(QWidget *parent)
     outerLayout->addWidget(scrollArea);
 
     auto *content = new QWidget(scrollArea);
-    content->setMinimumWidth(1500);
+    content->setMinimumWidth(0);
+    content->setObjectName("pageSurface");
 
     auto *rootLayout = new QVBoxLayout(content);
-    rootLayout->setContentsMargins(40, 32, 40, 28);
+    rootLayout->setContentsMargins(20, 18, 20, 18);
     rootLayout->setSpacing(18);
 
     auto *title = new QLabel("开发者测试", content);
     title->setStyleSheet("font-size: 26px; font-weight: 600; color: #1f2933;");
     rootLayout->addWidget(title);
+    auto* workspace = new QSplitter(Qt::Horizontal, content);
+    auto* experiments = new QTabWidget(workspace);
+    parameters_ = new AlgorithmParameterPanel(workspace);
+    parameters_->setMinimumWidth(320);
+    workspace->addWidget(experiments); workspace->addWidget(parameters_);
+    workspace->setStretchFactor(0, 3); workspace->setStretchFactor(1, 1); workspace->setSizes({1000, 340});
+    rootLayout->addWidget(workspace, 1);
+    auto addExperiment = [experiments](QWidget* widget, const QString& title) {
+        auto* scroll = new QScrollArea(experiments); scroll->setWidgetResizable(true); scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setWidget(widget); experiments->addTab(scroll, title);
+    };
+
 
     auto *cameraBox = new QGroupBox("单相机回调内存取图测试", content);
     auto *cameraLayout = new QVBoxLayout(cameraBox);
@@ -243,7 +258,7 @@ DeveloperPage::DeveloperPage(QWidget *parent)
     cameraDeviceLayout->addWidget(new QLabel("相机设备", cameraBox));
     cameraDeviceCombo_ = new QComboBox(cameraBox);
     cameraDeviceCombo_->addItem("请先扫描相机", QString());
-    cameraDeviceCombo_->setMinimumWidth(460);
+    cameraDeviceCombo_->setMinimumWidth(120);
     scanCameraButton_ = new QPushButton("扫描相机", cameraBox);
     openCameraButton_ = new QPushButton("打开相机", cameraBox);
     closeCameraButton_ = new QPushButton("关闭相机", cameraBox);
@@ -253,12 +268,12 @@ DeveloperPage::DeveloperPage(QWidget *parent)
     cameraDeviceLayout->addWidget(closeCameraButton_);
     cameraLayout->addLayout(cameraDeviceLayout);
 
-    auto *cameraBodyLayout = new QHBoxLayout;
+    auto *cameraBodyLayout = new QVBoxLayout;
     cameraBodyLayout->setSpacing(16);
 
     auto *cameraControlBox = new QGroupBox("采集参数与操作", cameraBox);
-    cameraControlBox->setMinimumWidth(500);
-    cameraControlBox->setMaximumWidth(620);
+    cameraControlBox->setMinimumWidth(240);
+    cameraControlBox->setMaximumWidth(16777215);
     auto *cameraControlLayout = new QVBoxLayout(cameraControlBox);
     cameraControlLayout->setContentsMargins(14, 18, 14, 14);
     cameraControlLayout->setSpacing(12);
@@ -348,7 +363,7 @@ DeveloperPage::DeveloperPage(QWidget *parent)
     cameraPreviewLayout->setSpacing(8);
     cameraPreview_ = new QLabel("相机打开并开始采集后，在这里显示回调图像", cameraPreviewBox);
     cameraPreview_->setAlignment(Qt::AlignCenter);
-    cameraPreview_->setMinimumSize(760, 520);
+    cameraPreview_->setMinimumSize(220, 180);
     cameraPreview_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     cameraPreview_->setStyleSheet("background: #111827; color: #cbd5e1; border: 1px solid #334155;");
     cameraFrameInfoLabel_ = new QLabel("帧信息：尚未收到图像", cameraPreviewBox);
@@ -363,10 +378,8 @@ DeveloperPage::DeveloperPage(QWidget *parent)
     cameraStatusLabel_->setWordWrap(true);
     cameraLayout->addWidget(cameraSaveInfoLabel_);
     cameraLayout->addWidget(cameraStatusLabel_);
-    rootLayout->addWidget(cameraBox);
+    addExperiment(cameraBox, QStringLiteral("相机测试"));
 
-    autoImagingTestWidget_ = new AutoImagingTestWidget(cameraController_.get(), content);
-    rootLayout->addWidget(autoImagingTestWidget_);
 
     // 单图轮廓测试与双图匹配解决的是两个不同问题，必须同时保留：
     // 前者逐阶段观察 findcircle 的边缘、链、弧段分类和拟合结果；
@@ -416,7 +429,7 @@ DeveloperPage::DeveloperPage(QWidget *parent)
     contourStatusLabel_ = new QLabel("状态：请选择一张图片。", contourBox);
     contourStatusLabel_->setWordWrap(true);
     contourLayout->addWidget(contourStatusLabel_);
-    rootLayout->addWidget(contourBox);
+    addExperiment(contourBox, QStringLiteral("轮廓检测"));
 
     auto *markerBox = new QGroupBox("双图标志点匹配测试", content);
     auto *markerLayout = new QVBoxLayout(markerBox);
@@ -477,8 +490,8 @@ DeveloperPage::DeveloperPage(QWidget *parent)
     markerGrid->setSpacing(12);
     markerSourcePreview_ = createPreviewLabel(markerBox);
     markerTargetPreview_ = createPreviewLabel(markerBox);
-    markerSourcePreview_->setMinimumSize(620, 460);
-    markerTargetPreview_->setMinimumSize(620, 460);
+    markerSourcePreview_->setMinimumSize(220, 180);
+    markerTargetPreview_->setMinimumSize(220, 180);
     markerGrid->addWidget(new QLabel("图1：检测点与匹配序号", markerBox), 0, 0);
     markerGrid->addWidget(new QLabel("图2：检测点与对应匹配序号", markerBox), 0, 1);
     markerGrid->addWidget(markerSourcePreview_, 1, 0);
@@ -488,7 +501,7 @@ DeveloperPage::DeveloperPage(QWidget *parent)
     markerStatusLabel_ = new QLabel("状态：请选择两张图片和匹配模式。", markerBox);
     markerStatusLabel_->setWordWrap(true);
     markerLayout->addWidget(markerStatusLabel_);
-    rootLayout->addWidget(markerBox);
+    addExperiment(markerBox, QStringLiteral("标志点匹配"));
 
     auto *templateBox = new QGroupBox("双图模板匹配测试", content);
     auto *templateLayout = new QVBoxLayout(templateBox);
@@ -523,14 +536,14 @@ DeveloperPage::DeveloperPage(QWidget *parent)
     auto *aPanel = new QVBoxLayout;
     aPanel->addWidget(new QLabel("A 图：在这里手动框选 ROI", templateBox));
     templateImageAView_ = new RoiImageView(templateBox);
-    templateImageAView_->setMinimumSize(560, 420);
+    templateImageAView_->setMinimumSize(220, 180);
     aPanel->addWidget(templateImageAView_, 1);
     templateImageLayout->addLayout(aPanel, 1);
 
     auto *bPanel = new QVBoxLayout;
     bPanel->addWidget(new QLabel("B 图：显示模板匹配到的位置", templateBox));
     templateImageBPreview_ = createPreviewLabel(templateBox);
-    templateImageBPreview_->setMinimumSize(560, 420);
+    templateImageBPreview_->setMinimumSize(220, 180);
     bPanel->addWidget(templateImageBPreview_, 1);
     templateImageLayout->addLayout(bPanel, 1);
     templateLayout->addLayout(templateImageLayout);
@@ -538,7 +551,7 @@ DeveloperPage::DeveloperPage(QWidget *parent)
     templateStatusLabel_ = new QLabel("状态：请选择 A 图和 B 图，然后在 A 图上拖出 ROI。", templateBox);
     templateStatusLabel_->setWordWrap(true);
     templateLayout->addWidget(templateStatusLabel_);
-    rootLayout->addWidget(templateBox);
+    addExperiment(templateBox, QStringLiteral("模板匹配"));
 
     rootLayout->addStretch();
     scrollArea->setWidget(content);
@@ -600,22 +613,18 @@ DeveloperPage::DeveloperPage(QWidget *parent)
                         .arg(dropped)
                         .arg(lastPath.isEmpty() ? QString() : QString("；最近文件：%1").arg(lastPath)));
             });
-    connect(autoImagingTestWidget_, &AutoImagingTestWidget::runningChanged,
-            this, [this](bool) { updateCameraUiState(); });
 
+    connect(parameters_, &AlgorithmParameterPanel::settingsApplied, this, [this] {
+        contourStatusLabel_->setText(QStringLiteral("参数已更新，请重新运行轮廓检测。"));
+        markerStatusLabel_->setText(QStringLiteral("参数已更新，请重新运行匹配。"));
+        for (auto* label : {edgePointsPreview_, chainAfterCutPreview_, finalChainPreview_, arcClassificationPreview_, fitEllipsePreview_, markerSourcePreview_, markerTargetPreview_}) { label->clear(); label->setText(QStringLiteral("参数已更新，等待重新计算")); }
+    });
+    for (auto* label : content->findChildren<QLabel*>()) if (label->text().size() > 30) label->setWordWrap(true);
     updateCameraUiState();
-
-    setStyleSheet(
-        "QGroupBox { font-size: 16px; font-weight: 600; color: #1f2933; }"
-        "QLabel, QLineEdit, QComboBox, QDoubleSpinBox, QCheckBox { font-size: 15px; }"
-        "QPushButton { font-size: 15px; padding: 7px 12px; min-height: 34px; }");
 }
 
 DeveloperPage::~DeveloperPage()
 {
-    if (autoImagingTestWidget_) {
-        autoImagingTestWidget_->stopTestAndWait();
-    }
     if (cameraController_) {
         disconnect(cameraController_.get(), nullptr, this, nullptr);
         cameraController_->setSaveEnabled(false);
@@ -626,9 +635,6 @@ DeveloperPage::~DeveloperPage()
 
 void DeveloperPage::hideEvent(QHideEvent *event)
 {
-    if (autoImagingTestWidget_) {
-        autoImagingTestWidget_->stopTestAndWait();
-    }
     if (cameraController_ && cameraController_->isOpen() && !event->spontaneous()) {
         closeCamera();
         if (!cameraController_->isOpen()) {
@@ -1082,7 +1088,7 @@ void DeveloperPage::updateCameraUiState()
 {
     const bool open = cameraController_ && cameraController_->isOpen();
     const bool capturing = cameraController_ && cameraController_->isCapturing();
-    const bool autoTestRunning = autoImagingTestWidget_ && autoImagingTestWidget_->isRunning();
+    const bool autoTestRunning = false;
     const bool hasSelection = cameraDeviceCombo_ && !cameraDeviceCombo_->currentData().toString().isEmpty();
 
     scanCameraButton_->setEnabled(!open && !autoTestRunning);
@@ -1177,7 +1183,7 @@ void DeveloperPage::runContourDetection()
     // 页面不复制算法，只读取这次运行后各目录中最新的图，保证开发者看到的
     // 中间结果与离线流程调用的同一套 findcircle 实现一致。
     std::vector<Point2D> markers;
-    const int count = findcircle_test(image, 1.0, 15.0, 10.0, markers);
+    const int count = findcircle_test(image, parameters_->settings().detection, markers);
 
     setPreviewImage(
         edgePointsPreview_,
@@ -1303,9 +1309,9 @@ void DeveloperPage::runMarkerMatching()
     std::vector<Point2D> sourceMarkers;
     std::vector<Point2D> targetMarkers;
     const int sourceCount =
-        findcircle_test(sourceImage, 1.0, 15.0, 10.0, sourceMarkers);
+        findcircle_test(sourceImage, parameters_->settings().detection, sourceMarkers);
     const int targetCount =
-        findcircle_test(targetImage, 1.0, 15.0, 10.0, targetMarkers);
+        findcircle_test(targetImage, parameters_->settings().detection, targetMarkers);
     if (sourceCount <= 0 || targetCount <= 0
         || sourceMarkers.empty() || targetMarkers.empty()) {
         markerStatusLabel_->setText(
@@ -1347,7 +1353,7 @@ void DeveloperPage::runMarkerMatching()
         toMatchPoints(sourceMarkers),
         toMatchPoints(targetMarkers),
         mode,
-        MarkerMatchParameters(),
+        mode == MarkerMatchMode::Temporal ? parameters_->settings().temporal : parameters_->settings().spatial,
         stereoContextPointer);
     if (!result.ok) {
         markerStatusLabel_->setText(
@@ -1456,7 +1462,7 @@ void DeveloperPage::runTemplateMatch()
 
     // matchTemplateCUDA 的语义是：在第一张完整图里，寻找第二张模板图。
     // 所以这里传入 B 完整图 + A 图裁剪出来的 temp 小图。
-    const cv::Rect matchedRect = matchTemplateCUDA(imageB, tempImage);
+    const cv::Rect matchedRect = matchTemplateCUDA(imageB, tempImage, nullptr, nullptr, parameters_->settings().templateMatching);
     if (matchedRect.empty()) {
         QMessageBox::warning(this, "匹配失败", "模板匹配没有在 B 图中找到有效区域。");
         return;

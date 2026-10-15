@@ -3,6 +3,7 @@
 
 #include <array>
 #include <functional>
+#include <exception>
 #include <utility>
 #include <vector>
 
@@ -46,10 +47,30 @@ struct IntegerSearchResult
 
 using IntegerEvaluator = std::function<double(int)>;
 
+// Raised only when a sticky ROI changes the score domain for the first time.
+struct ScoreDomainChanged final : std::exception {};
+IntegerSearchResult searchWithRoiRestart(bool fibonacci, int left, int right,
+    const IntegerEvaluator& evaluator, const std::function<void()>& restarted);
+
 std::vector<AeEntry> generateAeTable(
     const AeTableParameters &parameters = AeTableParameters());
 
 const std::array<AfEntry, 13> &defaultAfTable();
+
+// One immutable snapshot is passed to an optimization worker.
+struct OptimizationParameters {
+    AeTableParameters ae;
+    std::array<AfEntry, 13> af = defaultAfTable();
+    int shortAnchor = 3;
+    int teleAnchor = 9;
+    bool autoRoi = true;
+    int roiPaddingPixels = 64;
+    double roiPaddingRatio = .15;
+    int fineWindow = 328;
+    int freshFrames = 2;
+    int frameTimeoutMs = 8000;
+};
+bool validateOptimizationParameters(const OptimizationParameters& parameters);
 
 // width 表示端点之间的整数跨度。例如 width=328 对应中心两侧各 164。
 std::pair<int, int> centeredIntegerWindow(

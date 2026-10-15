@@ -4,6 +4,11 @@
 
 # ui 是一个库，不是可执行程序
 add_library(ui STATIC
+    algorithmparameterpanel.h
+    algorithmparameterpanel.cpp
+    imagingoptimizationpage.h
+    imagingoptimizationpage.cpp
+    optimizationfields.inc
     mainwindow.h
     mainwindow.cpp
     offlinepage.h
@@ -12,8 +17,10 @@ add_library(ui STATIC
     onlinepage.cpp
     developerpage.h
     developerpage.cpp
-    autoimagingtestwidget.h
-    autoimagingtestwidget.cpp
+    imagingoptimizationwidget.h
+    imagingoptimizationwidget.cpp
+    imagingoptimizationworker.h
+    imagingoptimizationworker.cpp
     roiimageview.h
     roiimageview.cpp
 )

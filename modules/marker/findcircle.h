@@ -1,5 +1,6 @@
 #ifndef FINDCIRCLE_H
 #define FINDCIRCLE_H
+#include "findcircleparameters.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <vector>
@@ -71,8 +72,8 @@ int fitellipse(double* xpos, double* ypos, int* curve_limits,
  *   concentric marker's inner and outer contours.
  *
  * The return value is the number of markers appended by this call, or -1 for
- * an empty input image. All remaining default thresholds are documented and
- * centralized at the beginning of findcircle.cu.
+ * an empty input image. Runtime business thresholds and defaults are centralized in
+ * findcircleparameters.inc; the configuration overload exposes them to callers.
  */
 
 // Offline entry: timing only, without debug images or detailed logs.
@@ -81,4 +82,7 @@ int findcircle(cv::Mat img, double sigma, double th_h, double th_l,
 // Developer entry: same algorithm with debug images and detailed logs.
 int findcircle_test(cv::Mat img, double sigma, double th_h, double th_l,
                     std::vector<Point2D>& markers);
+// Runtime configuration is copied into each invocation; no mutable global parameters.
+int findcircle(cv::Mat img, const FindCircleParameters& parameters, std::vector<Point2D>& markers);
+int findcircle_test(cv::Mat img, const FindCircleParameters& parameters, std::vector<Point2D>& markers);
 #endif

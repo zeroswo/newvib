@@ -5,6 +5,8 @@
 add_library(autoimaging STATIC
     autoimaging.h
     autoimaging.cpp
+    adaptiveroi.h
+    adaptiveroi.cpp
 )
 
 target_include_directories(autoimaging
@@ -14,6 +16,7 @@ target_include_directories(autoimaging
 )
 
 target_link_libraries(autoimaging
+    PUBLIC marker Qt5::Core
     PRIVATE
         $<$<CONFIG:Debug>:${OpenCV_LIB_DEBUG}>
         $<$<NOT:$<CONFIG:Debug>>:${OpenCV_LIB_RELEASE}>
