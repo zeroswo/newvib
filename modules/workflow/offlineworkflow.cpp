@@ -5,9 +5,9 @@
 #include "reconstruct.h"
 #include "templatematch.h"
 
-#include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QSaveFile>
 #include <QSet>
 #include <QTextStream>
 #include <QtMath>
@@ -90,9 +90,16 @@ bool pointOrder(const MarkerPoint2D& first, const MarkerPoint2D& second)
 WorkflowResult OfflineWorkflow::setAlgorithmSettings(const AlgorithmSettings& settings)
 {
     std::string error;
-    if (!validateFindCircleParameters(settings.detection, &error)) return {false, QString::fromStdString(error)};
-    if (!validateMarkerMatchParameters(settings.spatial, &error) || !validateMarkerMatchParameters(settings.temporal, &error)) return {false, QString::fromStdString(error)};
-    if (!validateTemplateMatchParameters(settings.templateMatching)) return {false, "模板匹配参数无效。"};
+    if (!validateFindCircleParameters(settings.detection, &error)) {
+        return {false, QString::fromStdString(error)};
+    }
+    if (!validateMarkerMatchParameters(settings.spatial, &error)
+        || !validateMarkerMatchParameters(settings.temporal, &error)) {
+        return {false, QString::fromStdString(error)};
+    }
+    if (!validateTemplateMatchParameters(settings.templateMatching)) {
+        return {false, "模板匹配参数无效。"};
+    }
     settings_ = settings;
     clearDetectionResults();
     return {true, "算法参数已应用，旧检测、位移和 PCA 结果已清空。"};
@@ -240,11 +247,9 @@ WorkflowResult OfflineWorkflow::detectAllPairs()
     }
 
     clearDetectionResults();
-    const int selectedPairIndex = currentPairIndex_;
     QStringList failures;
     int rawPairCount = 0;
     for (int frameIndex = 0; frameIndex < pairs_.size(); ++frameIndex) {
-        currentPairIndex_ = frameIndex;
         MatchedFrame frame;
         const MatchedFrame* temporalReference = matchedFrames_.isEmpty()
             ? nullptr
@@ -262,10 +267,6 @@ WorkflowResult OfflineWorkflow::detectAllPairs()
         rawPairCount += frame.leftPoints.size();
         matchedFrames_.append(frame);
     }
-    // 批量循环会暂时更新 currentPairIndex_ 以便日志记录，但不能悄悄改变
-    // 页面当前显示的图片组，否则用户随后点“检测单组”会处理另一帧。
-    currentPairIndex_ = selectedPairIndex;
-
     rebuildFlattenedPointLists();
     if (matchedFrames_.isEmpty()) {
         return {false, "批量检测失败：没有任何帧得到有效的左右空间匹配。"};
@@ -303,7 +304,7 @@ WorkflowResult OfflineWorkflow::calculatePcaAmplitude()
         return {false, "没有位移数据，请先计算三维位移。"};
     }
 
-    // 与参考 vibcalulate.cpp 相同，这里计算一个覆盖全部标志点的单一主模态：
+    // 计算全部有效轨迹的共享最大方差方向；这不是结构模态识别：
     //   1. 按 id 收集每个标志点随时间变化的三维位移；
     //   2. 每条轨迹分别减去自己的时间均值，避免不同零点或静态偏置污染协方差；
     //   3. 把全部中心化后的样本共同累加为 3x3 协方差矩阵；
@@ -409,13 +410,26 @@ WorkflowResult OfflineWorkflow::calculatePcaAmplitude()
     };
 }
 
+WorkflowResult OfflineWorkflow::calculateDisplacementAnalysis()
+{
+    QString error;
+    if (!analyzeDisplacement(displacementResults_, &displacementAnalysisResult_, &error)) {
+        return {false, error};
+    }
+    return {true, QString("位移分析完成：%1 个相邻帧位移，平均 %2 mm，最大 %3 mm；跳过 %4 处缺帧间隔。")
+                      .arg(displacementAnalysisResult_.steps.size())
+                      .arg(displacementAnalysisResult_.meanStep, 0, 'f', 6)
+                      .arg(displacementAnalysisResult_.maximumStep, 0, 'f', 6)
+                      .arg(displacementAnalysisResult_.skippedGapCount)};
+}
+
 WorkflowResult OfflineWorkflow::exportCsv(const QString& filePath) const
 {
     if (!hasDisplacementResults()) {
         return {false, "没有可导出的位移结果，请先计算三维位移。"};
     }
 
-    QFile file(filePath);
+    QSaveFile file(filePath);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
         return {false, "CSV 文件无法写入：" + filePath};
     }
@@ -476,6 +490,31 @@ WorkflowResult OfflineWorkflow::exportCsv(const QString& filePath) const
                << pcaAmplitudeResult_.explainedVarianceRatio << '\n';
     }
 
+    if (hasDisplacementAnalysisResult()) {
+        const auto& analysis = displacementAnalysisResult_;
+        stream << "\n位移分析（仅相邻帧）\n";
+        stream << "标志点序号,起始帧,结束帧,ΔX(mm),ΔY(mm),ΔZ(mm),位移量(mm)\n";
+        for (const auto& step : analysis.steps) {
+            stream << step.id << ',' << step.fromFrame + 1 << ',' << step.toFrame + 1 << ','
+                   << QString::number(step.x, 'f', 6) << ','
+                   << QString::number(step.y, 'f', 6) << ','
+                   << QString::number(step.z, 'f', 6) << ','
+                   << QString::number(step.magnitude, 'f', 6) << '\n';
+        }
+        stream << "\n平均帧间位移(mm),最大帧间位移(mm),整体空间线性度(%),正交偏差RMS(mm),跳过缺帧间隔数\n";
+        stream << analysis.meanStep << ',' << analysis.maximumStep << ',';
+        if (analysis.hasLinearity) {
+            stream << analysis.linearity * 100.0 << ',' << analysis.orthogonalRms;
+        } else {
+            stream << "未定义（静止轨迹）,";
+        }
+        stream << ',' << analysis.skippedGapCount << '\n';
+    }
+
+    stream.flush();
+    if (stream.status() != QTextStream::Ok || !file.commit()) {
+        return {false, "CSV 写入失败：" + filePath};
+    }
     return {true, "CSV 导出完成：" + QFileInfo(filePath).absoluteFilePath()};
 }
 
@@ -639,10 +678,7 @@ WorkflowResult OfflineWorkflow::runMarkerDetectionForPair(
         return {false, "左图 ROI 超出图像范围或为空。"};
     }
 
-    const cv::Mat leftTemplate = leftImage(leftRoi).clone();
-    if (leftTemplate.empty()) {
-        return {false, "左图 ROI 裁剪失败。"};
-    }
+    const cv::Mat leftRoiImage = leftImage(leftRoi);
 
     cv::Rect rightRoi;
     QString rightRoiSource;
@@ -653,7 +689,7 @@ WorkflowResult OfflineWorkflow::runMarkerDetectionForPair(
             return {false, "右图 ROI 超出图像范围或为空。"};
         }
     } else {
-        rightRoi = matchTemplateCUDA(rightImage, leftTemplate, nullptr, nullptr, settings_.templateMatching);
+        rightRoi = matchTemplateCUDA(rightImage, leftRoiImage, nullptr, nullptr, settings_.templateMatching);
         rightRoiSource = "模板匹配 ROI";
         if (rightRoi.empty()) {
             return {false, "模板匹配失败：未能在右图找到对应 ROI。"};
@@ -664,8 +700,7 @@ WorkflowResult OfflineWorkflow::runMarkerDetectionForPair(
         return {false, "右图 ROI 无效，无法裁剪检测区域。"};
     }
 
-    const cv::Mat leftRoiImage = leftImage(leftRoi).clone();
-    const cv::Mat rightRoiImage = rightImage(rightRoi).clone();
+    const cv::Mat rightRoiImage = rightImage(rightRoi);
 
     // 当前调用只读取已经应用的参数快照。默认值沿用原离线流程。
     std::vector<Point2D> leftMarkers;
@@ -820,6 +855,7 @@ WorkflowResult OfflineWorkflow::runReconstructionFromMatchedFrames()
     // 新出现、无法继承的 id 在它自己的首帧位移为 0。
     QHash<int, cv::Point3d> referencePositions;
     displacementResults_.clear();
+    displacementAnalysisResult_ = {};
     hasPcaAmplitudeResult_ = false;
     pcaAmplitudeResult_ = PcaAmplitudeResult();
 
@@ -828,6 +864,7 @@ WorkflowResult OfflineWorkflow::runReconstructionFromMatchedFrames()
     for (const MatchedFrame& frame : matchedFrames_) {
         if (frame.leftPoints.size() != frame.positions.size()) {
             displacementResults_.clear();
+            displacementAnalysisResult_ = {};
             return {false, QString("第 %1 帧内部点数与三维坐标数不一致。")
                                .arg(frame.frameIndex + 1)};
         }
@@ -881,6 +918,7 @@ void OfflineWorkflow::clearDetectionResults()
     leftPoints_.clear();
     rightPoints_.clear();
     displacementResults_.clear();
+    displacementAnalysisResult_ = {};
     hasPcaAmplitudeResult_ = false;
     pcaAmplitudeResult_ = PcaAmplitudeResult();
 }
@@ -890,6 +928,7 @@ void OfflineWorkflow::rebuildFlattenedPointLists()
     leftPoints_.clear();
     rightPoints_.clear();
     displacementResults_.clear();
+    displacementAnalysisResult_ = {};
     hasPcaAmplitudeResult_ = false;
     pcaAmplitudeResult_ = PcaAmplitudeResult();
     for (const MatchedFrame& frame : matchedFrames_) {

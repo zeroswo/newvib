@@ -6,6 +6,8 @@
 struct TemplateMatchParameters {
     double minimumScore = 0.0;
     double minimumPeakGap = 0.0;
+    bool enableMinimumScore = true;
+    bool enableMinimumPeakGap = true;
 };
 inline bool validateTemplateMatchParameters(const TemplateMatchParameters& p)
 {

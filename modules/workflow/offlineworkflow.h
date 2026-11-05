@@ -4,6 +4,7 @@
 #include "findcircle.h"
 #include "algorithmsettings.h"
 #include "markermatcher.h"
+#include "displacementanalysis.h"
 
 #include <QRect>
 #include <QString>
@@ -87,6 +88,7 @@ public:
     WorkflowResult detectAllPairs();
     WorkflowResult reconstructDisplacement();
     WorkflowResult calculatePcaAmplitude();
+    WorkflowResult calculateDisplacementAnalysis();
     WorkflowResult exportCsv(const QString& filePath) const;
 
     bool hasPairs() const;
@@ -108,6 +110,8 @@ public:
     QVector<MarkerPoint2D> rightPoints() const;
     QVector<DisplacementResult> displacementResults() const;
     PcaAmplitudeResult pcaAmplitudeResult() const;
+    bool hasDisplacementAnalysisResult() const { return !displacementAnalysisResult_.steps.isEmpty(); }
+    DisplacementAnalysisResult displacementAnalysisResult() const { return displacementAnalysisResult_; }
 
 private:
     // 每个成功帧只保留“已通过空间匹配”的左右点对和对应三维坐标。
@@ -148,6 +152,7 @@ private:
     QVector<MarkerPoint2D> rightPoints_;
     QVector<DisplacementResult> displacementResults_;
     PcaAmplitudeResult pcaAmplitudeResult_;
+    DisplacementAnalysisResult displacementAnalysisResult_;
     bool hasPcaAmplitudeResult_ = false;
 };
 

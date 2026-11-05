@@ -3,6 +3,7 @@
 #include "algorithmparameterpanel.h"
 #include "cameracontroller.h"
 #include "lenscontroller.h"
+#include "optimizationsamples.h"
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCoreApplication>
@@ -70,7 +71,12 @@ ImagingOptimizationWidget::ImagingOptimizationWidget(CameraController* left, Cam
     roi->addWidget(hint(QStringLiteral("左右非空点集全部一一匹配后启用 ROI，并按实测内参传播。AF 结束仍无 ROI 时使用全图完成细 AE。ROI 仅供过程评分与预览，最终结果只返回优化参数。"), this));
     roiStatus_ = hint(QStringLiteral("ROI：尚未建立"), this); roi->addWidget(roiStatus_); roi->addWidget(hint(QStringLiteral("关闭此功能可做全图调试，并允许只连接左侧设备。"), this));
     auto* af = stage(QStringLiteral("4 · 联合 AF 与逐挡标定"));
-    af->addWidget(hint(QStringLiteral("13 档斐波那契搜索；左右写入同一组 Zoom / Focus 地址。使用距离最近的粗 AE 锚点，等距离取短焦。AF 每次评价检查 ROI；新建 ROI 后从完整区间重启。"), this));
+    auto* afForm = form(af);
+    afSearchMethod_ = new QComboBox(this); afSearchMethod_->setObjectName("optimizationAfSearchMethod");
+    afSearchMethod_->addItem(QStringLiteral("斐波那契搜索"), "fibonacci");
+    afSearchMethod_->addItem(QStringLiteral("全量程扫描（12→0）"), "full_scan");
+    afForm->addRow(QStringLiteral("AF 搜索方法"), afSearchMethod_);
+    af->addWidget(hint(QStringLiteral("全扫描逐档停稳评价全部 13 档；斐波那契依赖单峰假设。两种方法共用两锚点粗 AE 和最终细 AE。左右写入相同地址，取最近的粗 AE 锚点，等距离取短焦。新建 ROI 后均从完整区间重启。"), this));
     afTable_ = new QTableWidget(13, 2, this); afTable_->setObjectName("optimizationAfTable"); afTable_->setHorizontalHeaderLabels({QStringLiteral("Zoom 地址"), QStringLiteral("Focus 地址")}); afTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     QStringList rows;
     for (int i = 0; i < 13; ++i) { rows << QString::number(i); for (int col = 0; col < 2; ++col) { auto* s = new QSpinBox(afTable_); s->setRange(col == 0 ? 3835 : 3007, col == 0 ? 7235 : 9207); s->setValue(col == 0 ? autoimaging::defaultAfTable()[i].zoom : autoimaging::defaultAfTable()[i].focus); afTable_->setCellWidget(i, col, s); } }
@@ -94,7 +100,20 @@ ImagingOptimizationWidget::ImagingOptimizationWidget(CameraController* left, Cam
     auto* fine = stage(QStringLiteral("5 · 细 AE 曝光优化")); auto* fineForm = form(fine); fineWindowSpin_ = integer(fineForm, QStringLiteral("AE 索引窗口跨度"), 328, 1, 65535);
     fine->addWidget(hint(QStringLiteral("固定最佳 AF 档位，在相应粗 AE 附近搜索。已有 ROI 时评价 ROI，否则评价全图；使用双方向 Brenner，左右等权平均。"), this));
     algorithms_ = new AlgorithmParameterPanel(this); algorithms_->showRoiStagesOnly(); stages_->addWidget(algorithms_); stageSelector_->addItem(QStringLiteral("6 · ROI 标志点检测与空间匹配"));
-    logEdit_ = new QPlainTextEdit(this); logEdit_->setReadOnly(true); logEdit_->setMaximumBlockCount(1200); stages_->addWidget(logEdit_); stageSelector_->addItem(QStringLiteral("7 · 评价记录"));
+    auto* records = new QWidget(this); auto* recordsLayout = new QVBoxLayout(records);
+    auto* recordActions = new QHBoxLayout;
+    exportSamplesButton_ = new QPushButton(QStringLiteral("导出采样 CSV"), records);
+    exportSamplesButton_->setObjectName("exportOptimizationSamples"); exportSamplesButton_->setEnabled(false);
+    sampleCountLabel_ = new QLabel(QStringLiteral("已记录 0 次采样"), records);
+    recordActions->addWidget(exportSamplesButton_); recordActions->addWidget(sampleCountLabel_, 1); recordsLayout->addLayout(recordActions);
+    recordsLayout->addWidget(hint(QStringLiteral("本页会话内累积多次运行，包含粗 AE、AF、细 AE、重拍和失败记录；退出程序前请导出。ROI 重启前后的分数分属不同评价域。"), records));
+    sampleTable_ = new QTableWidget(0, 9, records); sampleTable_->setObjectName("optimizationSamples");
+    sampleTable_->setHorizontalHeaderLabels({QStringLiteral("运行 / 序号"), QStringLiteral("AF 方法"), QStringLiteral("阶段"), QStringLiteral("AF / AE"), QStringLiteral("评价域"), QStringLiteral("联合评分"), QStringLiteral("采样 ms"), QStringLiteral("状态"), QStringLiteral("运行结果")});
+    sampleTable_->setEditTriggers(QAbstractItemView::NoEditTriggers); sampleTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    sampleTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents); recordsLayout->addWidget(sampleTable_, 2);
+    logEdit_ = new QPlainTextEdit(records); logEdit_->setReadOnly(true); logEdit_->setMaximumBlockCount(1200); recordsLayout->addWidget(logEdit_, 1);
+    stages_->addWidget(records); stageSelector_->addItem(QStringLiteral("7 · 评价记录与 CSV"));
+    connect(exportSamplesButton_, &QPushButton::clicked, this, &ImagingOptimizationWidget::exportSamples);
     profileControls_ = new QWidget(this); auto* profile = new QHBoxLayout(profileControls_); profile->setContentsMargins(0, 0, 0, 0);
     auto* load = new QPushButton(QStringLiteral("导入参数"), this); auto* save = new QPushButton(QStringLiteral("导出参数"), this); auto* defaults = new QPushButton(QStringLiteral("恢复默认"), this); profile->addWidget(load); profile->addWidget(save); profile->addWidget(defaults); layout->addWidget(profileControls_);
     connect(load, &QPushButton::clicked, this, &ImagingOptimizationWidget::loadProfile); connect(save, &QPushButton::clicked, this, &ImagingOptimizationWidget::saveProfile);
@@ -104,6 +123,7 @@ ImagingOptimizationWidget::ImagingOptimizationWidget(CameraController* left, Cam
 #include "optimizationfields.inc"
 #undef OPT_PARAMETER
         autoRoi_->setChecked(true); calibrationPath_->clear();
+        afSearchMethod_->setCurrentIndex(0);
         for (int i = 0; i < 13; ++i) for (int c = 0; c < 2; ++c) qobject_cast<QSpinBox*>(afTable_->cellWidget(i, c))->setValue(c == 0 ? p.af[i].zoom : p.af[i].focus);
     });
     progressBar_ = new QProgressBar(this); progressBar_->setRange(0, 1); progressBar_->setValue(0); progressBar_->setTextVisible(false); progressBar_->setFixedHeight(6); layout->addWidget(progressBar_);
@@ -163,11 +183,13 @@ void ImagingOptimizationWidget::startTest() {
     auto* thread = new QThread(this); auto* worker = new ImagingOptimizationWorker(cameras_, activeSides_, indices, serials, p, algorithms_->settings(), std::move(models), frameBuffer_); worker->moveToThread(thread);
     workerThread_ = thread; running_ = true;
     logEdit_->clear(); roiStatus_->setText(QStringLiteral("ROI：尚未建立")); emit roiChanged({}, {}, -1);
-    appendLog(QStringLiteral("开始优化：%1；连续采集新帧配对，不保证严格同步。").arg(p.autoRoi ? QStringLiteral("双目自动 ROI") : QStringLiteral("全图调试")));
+    appendLog(QStringLiteral("开始优化：%1；%2；连续采集新帧配对，不保证严格同步。").arg(p.autoRoi ? QStringLiteral("双目自动 ROI") : QStringLiteral("全图调试"), afSearchMethod_->currentText()));
     statusLabel_->setText(QStringLiteral("状态：成像优化正在运行……")); progressBar_->setRange(0, 0); emit runningChanged(true); updateUiState();
     connect(thread, &QThread::started, worker, &ImagingOptimizationWorker::run);
     connect(worker, &ImagingOptimizationWorker::phaseChanged, this, [this](const QString& text) { statusLabel_->setText(text); appendLog(text); });
     connect(worker, &ImagingOptimizationWorker::evaluationReady, this, &ImagingOptimizationWidget::appendLog);
+    connect(worker, &ImagingOptimizationWorker::sampleReady, this, &ImagingOptimizationWidget::appendSample);
+    connect(worker, &ImagingOptimizationWorker::samplingFinished, this, &ImagingOptimizationWidget::finishSampling);
     connect(worker, &ImagingOptimizationWorker::roiChanged, this, [this](const QRect& left, const QRect& right, int index) { roiStatus_->setText(QStringLiteral("ROI 已启用 · AF[%1]\n左 %2×%3 · 右 %4×%5").arg(index).arg(left.width()).arg(left.height()).arg(right.width()).arg(right.height())); emit roiChanged(left, right, index); });
     connect(worker, &ImagingOptimizationWorker::succeeded, this, [this](const QString& text) { statusLabel_->setText(QStringLiteral("状态：完成")); appendLog(text); progressBar_->setRange(0, 1); progressBar_->setValue(1); emit summaryReady(text); });
     auto ended = [this](const QString& text) { statusLabel_->setText(text); appendLog(text); progressBar_->setRange(0, 1); progressBar_->setValue(0); emit summaryReady(text); };
@@ -193,10 +215,54 @@ void ImagingOptimizationWidget::restoreCapture() {
     }
 }
 void ImagingOptimizationWidget::appendLog(const QString& message) { logEdit_->appendPlainText(QStringLiteral("[%1] %2").arg(QDateTime::currentDateTime().toString("HH:mm:ss.zzz"), message)); }
+void ImagingOptimizationWidget::appendSample(const QJsonObject& sample) {
+    samples_.append(sample);
+    const int row = sampleTable_->rowCount(); sampleTable_->insertRow(row);
+    const QString method = sample.value("af_method").toString() == "full_scan" ? QStringLiteral("全扫描") : QStringLiteral("斐波那契");
+    const QString domain = sample.value("score_domain").toString() == "roi" ? QStringLiteral("ROI") : QStringLiteral("全图");
+    const QMap<QString, QString> phaseNames{{"coarse_ae_short", QStringLiteral("短焦粗 AE")}, {"coarse_ae_tele", QStringLiteral("长焦粗 AE")}, {"af", QStringLiteral("联合 AF")}, {"fine_ae", QStringLiteral("细 AE")}, {"final_check", QStringLiteral("最终确认")}};
+    const QMap<QString, QString> stateNames{{"ok", QStringLiteral("有效")}, {"roi_discovered_restart", QStringLiteral("建立 ROI，重启")}, {"failed", QStringLiteral("失败")}, {"cancelled", QStringLiteral("取消")}};
+    const QStringList values{
+        sample.value("run_id").toString().left(8) + " / " + QString::number(sample.value("sample_index").toInt()),
+        method, phaseNames.value(sample.value("phase").toString(), sample.value("phase").toString()),
+        QStringLiteral("%1 / %2").arg(sample.value("af_index").toInt()).arg(sample.value("ae_index").toInt()),
+        domain, sample.contains("joint_score") ? QString::number(sample.value("joint_score").toDouble(), 'g', 10) : QString(),
+        QString::number(sample.value("sample_ms").toDouble(), 'f', 0), stateNames.value(sample.value("sample_status").toString(), sample.value("sample_status").toString()), QStringLiteral("运行中")};
+    for (int col = 0; col < values.size(); ++col) {
+        auto* item = new QTableWidgetItem(values[col]);
+        item->setToolTip(sample.value("error").toString()); sampleTable_->setItem(row, col, item);
+    }
+    sampleTable_->scrollToBottom();
+    sampleCountLabel_->setText(QStringLiteral("已记录 %1 次采样").arg(samples_.size()));
+    exportSamplesButton_->setEnabled(!running_);
+}
+void ImagingOptimizationWidget::finishSampling(const QString& runId, const QString& outcome, qint64 elapsedMs) {
+    const QString text = outcome == "succeeded" ? QStringLiteral("完成") : outcome == "cancelled" ? QStringLiteral("已取消") : QStringLiteral("失败");
+    for (int row = 0; row < samples_.size(); ++row) {
+        if (samples_[row].value("run_id").toString() != runId) continue;
+        samples_[row].insert("run_status", outcome); samples_[row].insert("run_elapsed_ms", double(elapsedMs));
+        sampleTable_->item(row, 8)->setText(text);
+    }
+    appendLog(QStringLiteral("本次运行总耗时 %1 ms（含初始化与最终回位）；采样记录已保留。").arg(elapsedMs));
+}
+void ImagingOptimizationWidget::exportSamples() {
+    if (running_ || samples_.isEmpty()) return;
+    QString path = QFileDialog::getSaveFileName(this, QStringLiteral("导出成像优化采样记录"),
+        QStringLiteral("imaging-samples-%1.csv").arg(QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss")), QStringLiteral("CSV (*.csv)"));
+    if (path.isEmpty()) return;
+    if (!path.endsWith(".csv", Qt::CaseInsensitive)) path += ".csv";
+    QString error;
+    if (!optimizationlog::writeCsv(path, samples_, &error)) {
+        QMessageBox::warning(this, QStringLiteral("导出失败"), error); return;
+    }
+    appendLog(QStringLiteral("已导出 %1 次采样：%2").arg(samples_.size()).arg(path));
+    statusLabel_->setText(QStringLiteral("采样 CSV 已导出：%1").arg(path));
+}
 void ImagingOptimizationWidget::updateUiState() {
     if (!stages_ || !profileControls_) return;
     for (int i = 0; i < stages_->count() - 1; ++i) stages_->widget(i)->setEnabled(!running_);
     profileControls_->setEnabled(!running_);
+    exportSamplesButton_->setEnabled(!running_ && !samples_.isEmpty());
     const bool ready = !running_ && cameras_[0] && cameras_[0]->isOpen() && lenses_[0]->currentData().isValid()
         && (!autoRoi_->isChecked() || (cameras_[1] && cameras_[1]->isOpen() && lenses_[1]->currentData().isValid()));
     emit availabilityChanged(ready);
@@ -210,12 +276,14 @@ bool ImagingOptimizationWidget::collectParameters(autoimaging::OptimizationParam
 #include "optimizationfields.inc"
 #undef OPT_PARAMETER
     p->autoRoi = autoRoi_->isChecked();
+    p->afSearchMethod = afSearchMethod_->currentData().toString() == "full_scan"
+        ? autoimaging::AfSearchMethod::FullScan : autoimaging::AfSearchMethod::Fibonacci;
     for (int i = 0; i < 13; ++i) p->af[i] = {qobject_cast<QSpinBox*>(afTable_->cellWidget(i, 0))->value(), qobject_cast<QSpinBox*>(afTable_->cellWidget(i, 1))->value()};
     if (!autoimaging::validateOptimizationParameters(*p)) { QMessageBox::warning(this, QStringLiteral("参数无效"), QStringLiteral("请检查曝光、光圈范围，并确保短焦锚点 < 长焦锚点。")); return false; }
     QSettings().setValue("imaging/profile", QJsonDocument(profileObject()).toJson(QJsonDocument::Compact)); return true;
 }
 QJsonObject ImagingOptimizationWidget::profileObject() const {
-    QJsonObject object{{"schemaVersion", 2}, {"kind", "imaging-optimization"}, {"autoRoi", autoRoi_->isChecked()}, {"calibrationManifest", calibrationPath_->text()}};
+    QJsonObject object{{"schemaVersion", 3}, {"kind", "imaging-optimization"}, {"autoRoi", autoRoi_->isChecked()}, {"calibrationManifest", calibrationPath_->text()}, {"afSearchMethod", afSearchMethod_->currentData().toString()}};
 #define OPT_PARAMETER(field, editor) object.insert(QStringLiteral(#field), editor->value());
 #include "optimizationfields.inc"
 #undef OPT_PARAMETER
@@ -223,7 +291,7 @@ QJsonObject ImagingOptimizationWidget::profileObject() const {
 }
 bool ImagingOptimizationWidget::applyProfile(const QJsonObject& object, QString* error) {
     const int version = object.value("schemaVersion").toInt(-1);
-    if ((version != 1 && version != 2) || object.value("kind").toString() != "imaging-optimization") { *error = QStringLiteral("参数文件格式不正确"); return false; }
+    if ((version != 1 && version != 2 && version != 3) || object.value("kind").toString() != "imaging-optimization") { *error = QStringLiteral("参数文件格式不正确"); return false; }
     autoimaging::OptimizationParameters candidate; QJsonObject migrated = object;
     if (version == 1) { migrated.insert("roiPaddingPixels", candidate.roiPaddingPixels); migrated.insert("roiPaddingRatio", candidate.roiPaddingRatio); }
 #define OPT_PARAMETER(field, editor) \
@@ -231,7 +299,10 @@ bool ImagingOptimizationWidget::applyProfile(const QJsonObject& object, QString*
       if (!value.isDouble() || !std::isfinite(v) || v < editor->minimum() || v > editor->maximum() || (std::is_integral<decltype(candidate.field)>::value && std::floor(v) != v)) { *error = QStringLiteral("无效参数：" #field); return false; } candidate.field = static_cast<decltype(candidate.field)>(v); }
 #include "optimizationfields.inc"
 #undef OPT_PARAMETER
-    if (version == 2 && (!object.value("autoRoi").isBool() || !object.value("calibrationManifest").isString())) { *error = QStringLiteral("ROI 配置缺失"); return false; }
+    if (version >= 2 && (!object.value("autoRoi").isBool() || !object.value("calibrationManifest").isString())) { *error = QStringLiteral("ROI 配置缺失"); return false; }
+    const QString afMethod = version >= 3 ? object.value("afSearchMethod").toString() : QStringLiteral("fibonacci");
+    if (afMethod != "fibonacci" && afMethod != "full_scan") { *error = QStringLiteral("AF 搜索方法无效"); return false; }
+    candidate.afSearchMethod = afMethod == "full_scan" ? autoimaging::AfSearchMethod::FullScan : autoimaging::AfSearchMethod::Fibonacci;
     const auto table = object.value("afTable").toArray(); if (table.size() != 13) { *error = QStringLiteral("AF 表必须有 13 行"); return false; }
     for (int i = 0; i < 13; ++i) {
         const auto row = table[i].toArray(); if (row.size() != 2) { *error = QStringLiteral("AF 行无效"); return false; }
@@ -243,7 +314,8 @@ bool ImagingOptimizationWidget::applyProfile(const QJsonObject& object, QString*
 #include "optimizationfields.inc"
 #undef OPT_PARAMETER
     for (int i = 0; i < 13; ++i) for (int col = 0; col < 2; ++col) qobject_cast<QSpinBox*>(afTable_->cellWidget(i, col))->setValue(col == 0 ? candidate.af[i].zoom : candidate.af[i].focus);
-    autoRoi_->setChecked(version == 2 ? object.value("autoRoi").toBool() : true); calibrationPath_->setText(object.value("calibrationManifest").toString()); return true;
+    afSearchMethod_->setCurrentIndex(afSearchMethod_->findData(afMethod));
+    autoRoi_->setChecked(version >= 2 ? object.value("autoRoi").toBool() : true); calibrationPath_->setText(object.value("calibrationManifest").toString()); return true;
 }
 void ImagingOptimizationWidget::loadProfile() {
     const auto path = QFileDialog::getOpenFileName(this, QStringLiteral("导入成像优化参数"), {}, QStringLiteral("JSON (*.json)")); if (path.isEmpty()) return;

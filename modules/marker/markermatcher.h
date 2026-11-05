@@ -10,8 +10,8 @@
 
 // 两张图的含义由模式决定：
 // - Temporal：同一相机在两个时刻拍摄，不使用运动模型，也不计算重投影误差；
-// - SpatialStereo：同一时刻的左右相机图，候选点对必须通过双目三角化，
-//   并把左右平均重投影误差加入匹配代价。
+// - SpatialStereo：同一时刻的左右相机图，先按标定筛选候选点对，
+//   再用双目三角化及左右平均重投影误差辅助匹配。
 enum class MarkerMatchMode {
     Temporal = 0,
     SpatialStereo = 1
@@ -61,6 +61,15 @@ struct MarkerMatchParameters
 
     // 用有限大数表示虚拟矩阵中的禁配位置，避免 Hungarian 接触 Inf/NaN。
     double forbiddenCost = 1.0e6;
+
+    bool enableTypeCosts = true;
+    bool enableNormalizedDistance = true;
+    bool enableNeighborhoodAngle = true;
+    bool enableReprojectionCost = true;
+    bool enableMissingNeighborPenalty = true;
+
+    // 空间匹配的 Sampson 距离上限（开方后的像素值），设为 0 可关闭。
+    double maxEpipolarErrorPixels = 3.0;
 };
 
 struct StereoMatchContext
@@ -104,7 +113,7 @@ struct MarkerMatchResult
 // 完整流程：
 // 1. 构造对称 kNN；
 // 2. 为每个点提取尺度归一化邻距序列和旋转不变的邻域夹角间隔；
-// 3. 计算所有真实候选代价，空间模式同时三角化并计算重投影误差；
+// 3. 空间模式先用极线筛点，仅对通过的候选计算匹配代价和三角化；
 // 4. 构造带删除/插入虚拟点的 (n+m)x(n+m) 矩阵；
 // 5. 只执行一次 O((n+m)^3) Hungarian 全局分配。
 MarkerMatchResult matchMarkerPoints(

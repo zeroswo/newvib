@@ -1,14 +1,18 @@
 #include "findcircle_internal.h"
 
-// CPU 仅负责原始弧方向分类、GPU 输入打包和最终点链导出。
-// 重连评分/双向选优/互反/UNKNOWN 冲突处理在 findcircle.cu 执行。
-// 链方向继承已知成员；拼接点直接交给既有椭圆拟合与过滤后端。
+// CPU 负责弧方向分类、保守网格候选筛选、固定顺序合并和最终点链导出。
+// GPU evaluates ordinary Kasa union fits; CPU grows groups in fixed candidate order.
+// 合并组统一方向，按圆心极角整理原始点后送入既有椭圆后端。
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <utility>
+#include <unordered_map>
 #include <vector>
 
 #include <opencv2/opencv.hpp>
@@ -80,13 +84,10 @@ const char* boundaryPolarityName(BoundaryPolarity polarity)
 
 
 struct ArcTurnStats {
-    int positiveCount = 0;
-    int negativeCount = 0;
-    int neutralCount = 0;
-    int signFlipCount = 0;
     int validCount = 0;
-    double dominantSignRatio = 0.0;
-    double signFlipRate = 0.0;
+    double signedAngle = 0.0;
+    double absoluteAngle = 0.0;
+    double consistency = 0.0;
     ArcDirection statisticalDirection = ArcDirection::Unknown;
 };
 
@@ -119,97 +120,83 @@ bool pointsCoincide(const cv::Point2d& first, const cv::Point2d& second)
            kNumericalTolerance.coincidentPointDistancePixels;
 }
 
-ArcTurnStats calculateArcTurnStats(const std::vector<cv::Point2d>& points,
-                                   bool closed, const FindCircleParameters& parameters)
+// Classification geometry only: sample at approximately one-pixel arc length,
+// then suppress subpixel zigzag. The measured coordinates used for ellipse
+// fitting and export are never moved or replaced by this proxy.
+std::vector<cv::Point2d> directionGeometry(const std::vector<cv::Point2d>& points,
+                                         bool closed, int window,
+                                         std::vector<size_t>* sourceIndices = nullptr)
+{
+    if (sourceIndices) sourceIndices->clear();
+    if (points.size() < 3) return points;
+    std::vector<double> distances(points.size() + (closed ? 1 : 0), 0.0);
+    for (size_t i = 1; i < distances.size(); ++i)
+        distances[i] = distances[i - 1] + vectorNorm(points[i % points.size()] - points[i - 1]);
+    const double length = distances.back();
+    if (!std::isfinite(length) || length <= kNumericalTolerance.genericZeroEpsilon)
+        return {};
+    const int count = static_cast<int>(std::min(8192.0,
+        std::max(3.0, std::ceil(length) + (closed ? 0.0 : 1.0))));
+    std::vector<cv::Point2d> sampled;
+    sampled.reserve(count);
+    size_t segment = 1;
+    for (int i = 0; i < count; ++i) {
+        const double s = length * i / (closed ? count : count - 1);
+        while (segment + 1 < distances.size() && distances[segment] < s) ++segment;
+        const double span = distances[segment] - distances[segment - 1];
+        const double t = span > kNumericalTolerance.genericZeroEpsilon
+            ? (s - distances[segment - 1]) / span : 0.0;
+        sampled.push_back(points[segment - 1] * (1.0 - t) +
+                          points[segment % points.size()] * t);
+        if (sourceIndices)
+            sourceIndices->push_back(t < 0.5 ? segment - 1 : segment % points.size());
+    }
+    const double sigma = std::max(1.0, static_cast<double>(window));
+    const int radius = std::min(static_cast<int>(std::ceil(3.0 * sigma)), (count - 1) / 2);
+    std::vector<double> weights(2 * radius + 1);
+    double weightSum = 0.0;
+    for (int k = -radius; k <= radius; ++k) {
+        weights[k + radius] = std::exp(-0.5 * k * k / (sigma * sigma));
+        weightSum += weights[k + radius];
+    }
+    std::vector<cv::Point2d> smoothed(count, cv::Point2d(0.0, 0.0));
+    for (int i = 0; i < count; ++i) {
+        for (int k = -radius; k <= radius; ++k) {
+            const int j = closed ? (i + k + count) % count : std::clamp(i + k, 0, count - 1);
+            smoothed[i] += sampled[j] * (weights[k + radius] / weightSum);
+        }
+    }
+    return smoothed;
+}
+
+ArcTurnStats calculateOpenArcTurnStats(const std::vector<cv::Point2d>& points,
+                                       const FindCircleParameters& parameters)
 {
     ArcTurnStats stats;
-    const int pointCount = static_cast<int>(points.size());
-    if (pointCount < 3) {
-        return stats;
-    }
-
-    const int maxWindow = std::max(1, (pointCount - 1) / 2);
-    const int window = std::min(parameters.turnWindowPoints,
-                                maxWindow);
-    if (!closed && pointCount <= 2 * window) {
-        return stats;
-    }
-
-    int previousSign = 0;
-    int firstSign = 0;
-    const int sampleCount = closed ? pointCount : pointCount - 2 * window;
-    for (int sample = 0; sample < sampleCount; ++sample) {
-        const int center = closed ? sample : sample + window;
-        const int previous = closed
-                                 ? (center - window + pointCount) % pointCount
-                                 : center - window;
-        const int next = closed
-                             ? (center + window) % pointCount
-                             : center + window;
-        const cv::Point2d firstVector = points[center] - points[previous];
-        const cv::Point2d secondVector = points[next] - points[center];
-        const double denominator = vectorNorm(firstVector) *
-                                   vectorNorm(secondVector);
-        if (denominator <= kNumericalTolerance.genericZeroEpsilon ||
-            !std::isfinite(denominator)) {
-            ++stats.neutralCount;
+    const auto geometry = directionGeometry(points, false, parameters.turnWindowPoints);
+    const int pointCount = static_cast<int>(geometry.size());
+    if (pointCount < 3) return stats;
+    const int window = std::min(parameters.turnWindowPoints, (pointCount - 1) / 2);
+    for (int center = window; center < pointCount - window; ++center) {
+        const auto u = geometry[center] - geometry[center - window];
+        const auto v = geometry[center + window] - geometry[center];
+        const double denominator = vectorNorm(u) * vectorNorm(v);
+        if (!std::isfinite(denominator) || denominator <= kNumericalTolerance.genericZeroEpsilon)
             continue;
-        }
-
-        const double normalizedCross =
-            cross2d(firstVector, secondVector) / denominator;
-        if (!std::isfinite(normalizedCross) ||
-            std::abs(normalizedCross) <=
-                parameters.normalizedCrossDeadZone) {
-            ++stats.neutralCount;
-            continue;
-        }
-
-        const int sign = normalizedCross > 0.0 ? 1 : -1;
-        if (firstSign == 0) {
-            firstSign = sign;
-        }
-        if (sign > 0) {
-            ++stats.positiveCount;
-        } else {
-            ++stats.negativeCount;
-        }
-        if (previousSign != 0 && sign != previousSign) {
-            ++stats.signFlipCount;
-        }
-        previousSign = sign;
+        const double angle = std::atan2(cross2d(u, v), u.dot(v));
+        if (!std::isfinite(angle)) continue;
+        stats.signedAngle += angle;
+        stats.absoluteAngle += std::abs(angle);
         ++stats.validCount;
     }
-
-    // 闭环的符号序列是周期序列，末项到首项也必须计入一次变号判断。
-    if (closed && stats.validCount > 1 &&
-        previousSign != firstSign) {
-        ++stats.signFlipCount;
-    }
-
-    if (stats.validCount > 0) {
-        stats.dominantSignRatio =
-            static_cast<double>(std::max(stats.positiveCount,
-                                         stats.negativeCount)) /
-            static_cast<double>(stats.validCount);
-    }
-    if (stats.validCount > 1) {
-        const int transitionCount =
-            closed ? stats.validCount : stats.validCount - 1;
-        stats.signFlipRate =
-            static_cast<double>(stats.signFlipCount) /
-            static_cast<double>(transitionCount);
-    }
-
-    if (stats.validCount >= parameters.minValidTurns &&
-        stats.dominantSignRatio >=
-            parameters.minDominantSignRatio &&
-        stats.signFlipRate <= parameters.maxSignFlipRate) {
-        stats.statisticalDirection =
-            stats.positiveCount >= stats.negativeCount
-                ? ArcDirection::Clockwise
-                : ArcDirection::CounterClockwise;
-    }
+    // Only numerical degeneracy protection remains for straight/zero-turn chains.
+    if (stats.absoluteAngle <= kNumericalTolerance.genericZeroEpsilon ||
+        std::abs(stats.signedAngle) <= kNumericalTolerance.genericZeroEpsilon)
+        return stats;
+    stats.consistency = std::clamp(std::abs(stats.signedAngle) / stats.absoluteAngle, 0.0, 1.0);
+    if (!parameters.enableTurnConsistency || stats.consistency >= parameters.minTurnConsistency)
+        stats.statisticalDirection = stats.signedAngle > 0.0
+            ? ArcDirection::Clockwise : ArcDirection::CounterClockwise;
     return stats;
 }
 
@@ -252,13 +239,13 @@ double signedAreaEpsilon(const std::vector<cv::Point2d>& points)
 
 void updateArcDescriptor(ArcContour& arc, const FindCircleParameters& parameters)
 {
-    arc.turnStats = calculateArcTurnStats(arc.points, arc.closed, parameters);
+    arc.turnStats = {};
     arc.signedArea2 = arc.closed ? calculateSignedArea2(arc.points) : 0.0;
     arc.areaDirection = ArcDirection::Unknown;
-    arc.direction = arc.turnStats.statisticalDirection;
+    arc.direction = ArcDirection::Unknown;
     arc.polarity = BoundaryPolarity::Unknown;
-
     if (arc.closed) {
+        // Closed boundaries use signed area only; open-arc consistency is not a gate.
         const double epsilon = signedAreaEpsilon(arc.points);
         if (arc.signedArea2 > epsilon) {
             arc.areaDirection = ArcDirection::Clockwise;
@@ -267,15 +254,11 @@ void updateArcDescriptor(ArcContour& arc, const FindCircleParameters& parameters
             arc.areaDirection = ArcDirection::CounterClockwise;
             arc.polarity = BoundaryPolarity::DarkInsideBrightOutside;
         }
-
-        // 面积负责闭环极性，叉积统计负责所有轮廓统一的初筛分类。
-        // 两种独立方向证据不完整或冲突时，不让该闭环进入顺/逆弧配对。
-        if (arc.areaDirection == ArcDirection::Unknown ||
-            arc.direction != arc.areaDirection) {
-            arc.direction = ArcDirection::Unknown;
-        }
+        arc.direction = arc.areaDirection;
+    } else {
+        arc.turnStats = calculateOpenArcTurnStats(arc.points, parameters);
+        arc.direction = arc.turnStats.statisticalDirection;
     }
-
 }
 
 std::vector<ArcContour> buildArcContours(const double* xpos,
@@ -288,6 +271,8 @@ std::vector<ArcContour> buildArcContours(const double* xpos,
     std::ostream& detailLog = detailLogStream(verboseLogs);
     std::vector<ArcContour> arcs;
     arcs.reserve(std::max(0, contourCount));
+    const size_t minimumPoints = static_cast<size_t>(minimumArcPointsForClassification(parameters));
+    size_t filteredShortArcs = 0;
     for (int contour = 0; contour < contourCount; ++contour) {
         ArcContour arc;
         arc.groupId = contour;
@@ -310,24 +295,30 @@ std::vector<ArcContour> buildArcContours(const double* xpos,
             pointsCoincide(arc.points.front(), arc.points.back())) {
             arc.points.pop_back();
         }
+        if (arc.points.size() < minimumPoints) {
+            ++filteredShortArcs;
+            continue;
+        }
+        arc.order = static_cast<int>(arcs.size());
         updateArcDescriptor(arc, parameters);
-
         detailLog << "[arc_class] contour=" << contour
                   << " points=" << arc.points.size()
                   << " topology=" << (arc.closed ? "CLOSED" : "OPEN")
                   << " signedArea2=" << arc.signedArea2
-                  << " positiveTurns=" << arc.turnStats.positiveCount
-                  << " negativeTurns=" << arc.turnStats.negativeCount
-                  << " neutralTurns=" << arc.turnStats.neutralCount
-                  << " dominantRatio=" << arc.turnStats.dominantSignRatio
-                  << " signFlipRate=" << arc.turnStats.signFlipRate
-                  << " areaDirection="
-                  << arcDirectionName(arc.areaDirection)
+                  << " validTurns=" << arc.turnStats.validCount
+                  << " signedTurnRad=" << arc.turnStats.signedAngle
+                  << " absoluteTurnRad=" << arc.turnStats.absoluteAngle
+                  << " turnConsistency=" << arc.turnStats.consistency
+                  << " areaDirection=" << arcDirectionName(arc.areaDirection)
                   << " direction=" << arcDirectionName(arc.direction)
                   << " polarity=" << boundaryPolarityName(arc.polarity)
                   << std::endl;
         arcs.push_back(std::move(arc));
     }
+    detailLog << "[arc_size_filter] radiusMinPx=" << parameters.minSemiAxis
+              << " minimumArcDegrees=30 minimumPoints=" << minimumPoints
+              << " rejected=" << filteredShortArcs << " retained=" << arcs.size()
+              << std::endl;
     return arcs;
 }
 
@@ -351,8 +342,8 @@ void saveArcClassificationDebug(const std::vector<ArcContour>& arcs,
         return;
     }
 
-    static int debugFrameId = 0;
-    const int frameId = debugFrameId++;
+    static std::atomic<int> debugFrameId{0};
+    const int frameId = debugFrameId.fetch_add(1, std::memory_order_relaxed);
     const bool horizontalLegend = imageWidth >= 260;
     const int legendHeight = horizontalLegend ? 28 : 62;
     cv::Mat debugImage(imageHeight + legendHeight, imageWidth, CV_8UC3,
@@ -406,106 +397,255 @@ void saveArcClassificationDebug(const std::vector<ArcContour>& arcs,
               << std::endl;
 }
 
+void orderMergedArcPoints(ArcContour& arc, const GpuArcFit& fit)
+{
+    // The ellipse/polar stages need ordered samples. Order only after growing
+    // a group; this does not create links or move any measured coordinates.
+    std::vector<std::pair<double, cv::Point2d>> ordered;
+    ordered.reserve(arc.points.size());
+    for (const auto& p : arc.points)
+        ordered.emplace_back(std::atan2(p.y - fit.centerY, p.x - fit.centerX), p);
+    const double sign = arc.direction == ArcDirection::CounterClockwise ? -1.0 : 1.0;
+    std::stable_sort(ordered.begin(), ordered.end(), [sign](const auto& a, const auto& b) {
+        return sign * a.first < sign * b.first;
+    });
+    // Keep the largest missing angular sector outside the open point sequence.
+    size_t first = 0;
+    double largestGap = -1.0;
+    for (size_t i = 0; i < ordered.size(); ++i) {
+        const size_t j = (i + 1) % ordered.size();
+        double gap = sign * (ordered[j].first - ordered[i].first);
+        if (gap < 0.0) gap += 2.0 * CV_PI;
+        if (gap > largestGap) { largestGap = gap; first = j; }
+    }
+    arc.points.clear();
+    for (size_t k = 0; k < ordered.size(); ++k)
+        arc.points.push_back(ordered[(first + k) % ordered.size()].second);
+}
+
+struct ArcBounds {
+    double minX, maxX, minY, maxY;
+};
+
+// Each AABB is indexed in every covered cell. Centroid/endpoint indexing alone
+// would miss long arcs. Oversized queries and disabled radius limits fall back
+// to the full set; the grid must never introduce a new geometric restriction.
+class ArcSpatialGrid {
+    struct Cell {
+        int64_t x, y;
+        bool operator==(const Cell& other) const { return x == other.x && y == other.y; }
+    };
+    struct Hash {
+        size_t operator()(const Cell& cell) const {
+            const size_t x = std::hash<int64_t>{}(cell.x);
+            return x ^ (std::hash<int64_t>{}(cell.y) + size_t(0x9e3779b9) + (x << 6) + (x >> 2));
+        }
+    };
+public:
+    ArcSpatialGrid(size_t count, double distance)
+        : distance_(distance), cellSize_(std::isfinite(distance) ? distance / 2.0 : 1.0),
+          occupied_(count), overflow_(count, false), seen_(count, 0) {}
+
+    void erase(int id) {
+        for (const auto& cell : occupied_[id]) {
+            auto found = buckets_.find(cell);
+            auto& ids = found->second;
+            ids.erase(std::remove(ids.begin(), ids.end(), id), ids.end());
+            if (ids.empty()) buckets_.erase(found);
+        }
+        occupied_[id].clear();
+        overflow_[id] = false;
+    }
+    void insert(int id, const ArcBounds& bounds) {
+        if (!cells(bounds, 0.0, occupied_[id])) { overflow_[id] = true; return; }
+        for (const auto& cell : occupied_[id]) buckets_[cell].push_back(id);
+    }
+    std::vector<int> query(const ArcBounds& bounds, double padding) {
+        std::vector<Cell> region;
+        std::vector<int> result;
+        if (!std::isfinite(distance_) || !cells(bounds, padding, region)) {
+            for (int i = 0; i < static_cast<int>(occupied_.size()); ++i) result.push_back(i);
+            return result;
+        }
+        if (++stamp_ == 0) { std::fill(seen_.begin(), seen_.end(), 0); ++stamp_; }
+        auto add = [&](int id) {
+            if (seen_[id] != stamp_) { seen_[id] = stamp_; result.push_back(id); }
+        };
+        for (const auto& cell : region) {
+            const auto found = buckets_.find(cell);
+            if (found != buckets_.end()) for (int id : found->second) add(id);
+        }
+        for (int i = 0; i < static_cast<int>(overflow_.size()); ++i)
+            if (overflow_[i]) add(i);
+        std::sort(result.begin(), result.end()); // original first-passing order
+        return result;
+    }
+private:
+    bool cells(const ArcBounds& b, double padding, std::vector<Cell>& result) const {
+        if (!std::isfinite(distance_)) return false;
+        const double x0 = std::floor((b.minX - padding) / cellSize_);
+        const double x1 = std::floor((b.maxX + padding) / cellSize_);
+        const double y0 = std::floor((b.minY - padding) / cellSize_);
+        const double y1 = std::floor((b.maxY + padding) / cellSize_);
+        // Bound enumeration/memory and avoid undefined floating-to-int casts.
+        constexpr double safeCoordinate = double(int64_t(1) << 50);
+        if (!std::isfinite(x0) || !std::isfinite(x1) || !std::isfinite(y0) || !std::isfinite(y1)
+            || std::abs(x0) > safeCoordinate || std::abs(x1) > safeCoordinate
+            || std::abs(y0) > safeCoordinate || std::abs(y1) > safeCoordinate
+            || (x1 - x0 + 1.0) * (y1 - y0 + 1.0) > 4096.0) return false;
+        for (int64_t x = static_cast<int64_t>(x0); x <= static_cast<int64_t>(x1); ++x)
+            for (int64_t y = static_cast<int64_t>(y0); y <= static_cast<int64_t>(y1); ++y)
+                result.push_back({x, y});
+        return true;
+    }
+    double distance_, cellSize_;
+    std::unordered_map<Cell, std::vector<int>, Hash> buckets_;
+    std::vector<std::vector<Cell>> occupied_;
+    std::vector<bool> overflow_;
+    std::vector<unsigned int> seen_;
+    unsigned int stamp_ = 0;
+};
+
 void reconnectArcContours(std::vector<ArcContour>& arcs,
                           const FindCircleRunOptions& options)
 {
     const auto start = FindCircleClock::now();
     std::ostream& log = detailLogStream(options.verboseLogs);
+    const size_t originalCount = arcs.size();
+    std::string parameterError;
+    if (!validateFindCircleParameters(options.parameters, &parameterError))
+        throw std::invalid_argument(parameterError);
+    const double distance = options.parameters.enableMaxSemiAxis
+        ? 2.0 * options.parameters.maxSemiAxis : std::numeric_limits<double>::infinity();
+    ArcSpatialGrid grid(arcs.size(), distance);
+    std::vector<ArcBounds> bounds;
     std::vector<cv::Point2d> points;
     std::vector<GpuArcDescriptor> descriptors;
-    descriptors.reserve(arcs.size());
-    for (const ArcContour& arc : arcs) {
-        const size_t limit = static_cast<size_t>(std::numeric_limits<int>::max());
-        if (arc.points.size() > limit || points.size() > limit - arc.points.size())
-            throw std::length_error("Arc point count exceeds int indexing");
-        GpuArcDescriptor d;
-        d.begin = static_cast<int>(points.size());
-        d.count = static_cast<int>(arc.points.size());
-        d.direction = arc.direction;
-        d.closed = arc.closed;
-        descriptors.push_back(d);
-        points.insert(points.end(), arc.points.begin(), arc.points.end());
-    }
-    const auto gpuStart = FindCircleClock::now();
-    const GpuArcLinks links = reconnectArcsGpu(points, descriptors, options.parameters);
-    const double gpuMs = elapsedMilliseconds(gpuStart, FindCircleClock::now());
-    size_t linkCount = 0;
+    double coordinateScale = 1.0;
     for (int i = 0; i < static_cast<int>(arcs.size()); ++i) {
-        if (links.next[i] >= 0) {
-            ++linkCount;
-            log << "[arc_reconnect] from=" << i << " to=" << links.next[i]
-                << " kasaMaxRmsPx=" << links.nextScore[i] << std::endl;
+        const auto& arc = arcs[i];
+        if (arc.points.size() > static_cast<size_t>((std::numeric_limits<int>::max)()) - points.size())
+            throw std::length_error("Arc point count exceeds int indexing");
+        descriptors.push_back({static_cast<int>(points.size()), static_cast<int>(arc.points.size()),
+                               arc.direction, arc.closed});
+        points.insert(points.end(), arc.points.begin(), arc.points.end());
+        const auto first = arc.points.front();
+        ArcBounds box{first.x, first.x, first.y, first.y};
+        for (const auto& p : arc.points) {
+            box.minX = (std::min)(box.minX, p.x); box.maxX = (std::max)(box.maxX, p.x);
+            box.minY = (std::min)(box.minY, p.y); box.maxY = (std::max)(box.maxY, p.y);
+            coordinateScale = (std::max)({coordinateScale, std::abs(p.x), std::abs(p.y)});
         }
+        bounds.push_back(box);
+        if (!arc.closed) grid.insert(i, box);
     }
-
-    // GPU 最终图的每个节点入/出度至多1，因此只会产生开链和简单环。
-    // 先从所有开链头遍历，再从剩余节点中的最小编号遍历环。
-    std::vector<bool> visited(arcs.size(), false);
-    std::vector<ArcContour> assembled;
-    assembled.reserve(arcs.size());
-    auto appendChain = [&](int first) {
-        ArcContour output;
-        output.order = arcs[first].order;
-        output.groupId = arcs[first].groupId;
-        output.closed = arcs[first].closed; // 原始像素链闭环保持原样
-        int current = first;
-        while (current >= 0) {
-            if (visited[current]) {
-                if (current != first)
-                    throw std::logic_error("GPU arc graph contains a non-reciprocal chain");
-                output.closed = true;
-                break;
+    // Conservative padding protects the unchanged GPU distance gate at floating
+    // point boundaries. The GPU remains authoritative for final acceptance.
+    const double padding = std::isfinite(distance)
+        ? distance + 32.0 * std::numeric_limits<double>::epsilon()
+            * (std::max)(coordinateScale, distance) : distance;
+    thread_local GpuArcWorkspace workspace;
+    const auto setupStart = FindCircleClock::now();
+    if (arcs.size() > 1) workspace.beginFrame(points, descriptors);
+    double gpuMs = elapsedMilliseconds(setupStart, FindCircleClock::now());
+    std::vector<GpuArcFit> models(arcs.size());
+    std::vector<unsigned char> active(arcs.size(), 1);
+    std::vector<unsigned char> exhausted(arcs.size(), 0);
+    std::vector<int> candidates;
+    size_t mergedCount = 0, searches = 0, targetedScans = 0, rangeRejected = 0;
+    int changedGroup = -1;
+    for (;;) {
+        int mergedGroup = -1;
+        for (int i = 0; i < static_cast<int>(arcs.size()); ++i) {
+            if (!active[i] || arcs[i].closed) continue;
+            if (exhausted[i] && changedGroup <= i) continue;
+            candidates.clear();
+            const auto addCandidate = [&](int j) {
+                if (j <= i || !active[j] || arcs[j].closed) return;
+                const auto a = arcs[i].direction, b = arcs[j].direction;
+                if (a == ArcDirection::Unknown && b == ArcDirection::Unknown) return;
+                if (a != ArcDirection::Unknown && b != ArcDirection::Unknown && a != b) return;
+                const auto& aBox = bounds[i];
+                const auto& bBox = bounds[j];
+                const double dx = (std::max)({0.0, aBox.minX - bBox.maxX, bBox.minX - aBox.maxX});
+                const double dy = (std::max)({0.0, aBox.minY - bBox.maxY, bBox.minY - aBox.maxY});
+                if (std::hypot(dx, dy) > padding) { ++rangeRejected; return; }
+                candidates.push_back(j);
+            };
+            if (exhausted[i]) {
+                // An exhausted group can only gain a match with the latest
+                // changed group. If an earlier group accepts it, that target
+                // is removed and the next pass only has to check the new union.
+                addCandidate(changedGroup);
+                ++targetedScans;
+            } else {
+                for (int j : grid.query(bounds[i], padding)) addCandidate(j);
             }
-            visited[current] = true;
-            const ArcContour& source = arcs[current];
-            output.order = std::min(output.order, source.order);
-            output.sourceContourIds.insert(output.sourceContourIds.end(),
+            exhausted[i] = 1;
+            if (candidates.empty()) continue;
+            const auto gpuStart = FindCircleClock::now();
+            const auto fits = workspace.fitCandidates(i, candidates, options.parameters);
+            gpuMs += elapsedMilliseconds(gpuStart, FindCircleClock::now());
+            ++searches;
+            size_t accepted = fits.size();
+            for (size_t k = 0; k < fits.size(); ++k) {
+                if (std::isfinite(fits[k].rms)) { accepted = k; break; }
+            }
+            if (accepted == fits.size()) continue;
+            const int j = candidates[accepted];
+            auto& group = arcs[i];
+            const auto& source = arcs[j];
+            group.points.insert(group.points.end(), source.points.begin(), source.points.end());
+            group.sourceContourIds.insert(group.sourceContourIds.end(),
                 source.sourceContourIds.begin(), source.sourceContourIds.end());
-            if (source.direction != ArcDirection::Unknown) {
-                if (output.direction != ArcDirection::Unknown &&
-                    output.direction != source.direction)
-                    throw std::logic_error("GPU arc graph contains opposite directions");
-                output.direction = source.direction;
-            }
-            size_t begin = 0;
-            if (!output.points.empty() && !source.points.empty() &&
-                pointsCoincide(output.points.back(), source.points.front()))
-                begin = 1;
-            output.points.insert(output.points.end(), source.points.begin() + begin,
-                                 source.points.end());
-            const int next = links.next[current];
-            if (next >= 0 && links.previous[next] != current)
-                throw std::logic_error("GPU arc link is not reciprocal");
-            current = next;
+            if (group.direction == ArcDirection::Unknown) group.direction = source.direction;
+            group.order = std::min(group.order, source.order);
+            models[i] = fits[accepted];
+            if (options.verboseLogs) log << "[arc_merge] group=" << group.groupId << " added=" << source.groupId
+                << " points=" << group.points.size() << " radiusPx=" << models[i].radius
+                << " rmsPx=" << models[i].rms << std::endl;
+            const auto mergeStart = FindCircleClock::now();
+            workspace.mergeGroups(i, j);
+            gpuMs += elapsedMilliseconds(mergeStart, FindCircleClock::now());
+            grid.erase(i);
+            grid.erase(j);
+            bounds[i] = {(std::min)(bounds[i].minX, bounds[j].minX),
+                         (std::max)(bounds[i].maxX, bounds[j].maxX),
+                         (std::min)(bounds[i].minY, bounds[j].minY),
+                         (std::max)(bounds[i].maxY, bounds[j].maxY)};
+            grid.insert(i, bounds[i]);
+            active[j] = 0;
+            exhausted[i] = 0;
+            ++mergedCount;
+            mergedGroup = i;
+            break;
         }
-        if (output.closed && output.points.size() > 1 &&
-            pointsCoincide(output.points.front(), output.points.back()))
-            output.points.pop_back();
-        // 不在拼接接缝处重新统计转向；UNKNOWN 只继承已知成员方向。
-        output.polarity = output.direction == ArcDirection::Clockwise
+        if (mergedGroup < 0) break;
+        changedGroup = mergedGroup;
+    }
+    size_t retained = 0;
+    for (size_t i = 0; i < arcs.size(); ++i) {
+        if (!active[i]) continue;
+        auto& group = arcs[i];
+        if (std::isfinite(models[i].rms)) orderMergedArcPoints(group, models[i]);
+        group.polarity = group.direction == ArcDirection::Clockwise
             ? BoundaryPolarity::BrightInsideDarkOutside
-            : output.direction == ArcDirection::CounterClockwise
+            : group.direction == ArcDirection::CounterClockwise
                 ? BoundaryPolarity::DarkInsideBrightOutside : BoundaryPolarity::Unknown;
-        log << "[arc_reconnect] group=" << output.groupId
-            << " members=" << output.sourceContourIds.size()
-            << " points=" << output.points.size()
-            << " direction=" << arcDirectionName(output.direction)
-            << " closed=" << output.closed << std::endl;
-        assembled.push_back(std::move(output));
-    };
-    for (int i = 0; i < static_cast<int>(arcs.size()); ++i)
-        if (!visited[i] && links.previous[i] < 0) appendChain(i);
-    for (int i = 0; i < static_cast<int>(arcs.size()); ++i)
-        if (!visited[i]) appendChain(i);
-    std::sort(assembled.begin(), assembled.end(),
-        [](const ArcContour& a, const ArcContour& b) { return a.order < b.order; });
-    const size_t originalCount = arcs.size();
-    arcs = std::move(assembled);
-    std::cout << "[arc_reconnect_timing] backend=CUDA_KASA"
+        if (retained != i) arcs[retained] = std::move(group);
+        ++retained;
+    }
+    arcs.resize(retained);
+    const auto counters = originalCount > 1 ? workspace.stats() : GpuArcWorkspaceStats{};
+    std::cout << "[arc_reconnect_timing] backend=CUDA_KASA_GRID"
               << " inputArcs=" << originalCount << " outputArcs=" << arcs.size()
-              << " acceptedLinks=" << linkCount << " gpuMs=" << gpuMs
+              << " acceptedMerges=" << mergedCount << " searches=" << searches
+              << " candidateFits=" << counters.candidateFits << " targetedScans=" << targetedScans
+              << " rangeRejected=" << rangeRejected << " allocations=" << counters.allocations
+              << " uploadedBytes=" << counters.uploadedBytes
+              << " gpuMs=" << gpuMs
               << " totalMs=" << elapsedMilliseconds(start, FindCircleClock::now())
-              << " oneShot=1" << std::endl;
+              << std::endl;
 }
 
 void flattenArcContours(const std::vector<ArcContour>& arcs,
@@ -580,28 +720,15 @@ ArcProcessingStats processArcContours(double* xpos,
     }
     result.debugMs = elapsedMilliseconds(debugStart, FindCircleClock::now());
 
-    // 阶段 3：GPU Kasa 几何评分、双向选优、互反与 UNKNOWN 冲突裁边；
-    // CPU 按最终索引图导出点链，不补点、不重分类、不按距离猜测闭合。
+    // 阶段3：在约束下搜索候选，联合Kasa与整组RMS合格即合并，再继续搜索。
+    // 合并组按拟合圆心极角整理点序，原始测量坐标不变。
     const auto reconnectStart = FindCircleClock::now();
-    reconnectArcContours(arcs, options);
+    if (options.parameters.enableArcReconnect) reconnectArcContours(arcs, options);
     result.reconnectMs = elapsedMilliseconds(reconnectStart,
                                              FindCircleClock::now());
 
-    // 阶段 4：只删除没有连接到任何已知方向弧的 UNKNOWN。
-    // 已连接的 UNKNOWN 在导出时继承方向，直接进入既有椭圆后端。
-    const int beforeFilterCount = static_cast<int>(arcs.size());
-    arcs.erase(std::remove_if(arcs.begin(), arcs.end(),
-                              [](const ArcContour& arc) {
-                                  return arc.direction == ArcDirection::Unknown;
-                              }),
-               arcs.end());
-    result.filteredUnknownCount =
-        beforeFilterCount - static_cast<int>(arcs.size());
-    detailLog << "[arc_filter] before=" << beforeFilterCount
-              << " filteredUnknown=" << result.filteredUnknownCount
-              << " remaining=" << arcs.size() << std::endl;
-
-    // 阶段 5：重建平面数组。此后的轮廓下标、闭合状态和方向必须严格一一对应。
+    // Export groups directly. Unknown is not pruned as a graph operation;
+    // the existing ellipse entry handles candidates without a known direction.
     const auto flattenStart = FindCircleClock::now();
     flattenArcContours(arcs, xpos, ypos, curveLimits, curveClosed,
                        pointCount, contourCount, directions);

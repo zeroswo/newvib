@@ -4,11 +4,12 @@
 // 本文件负责 GPU/Devernay 前端、GPU 弧段重连和顶层调度。
 // 第一次阅读建议从 findcircleImpl() 开始，按以下顺序追踪：
 //   图像准备 -> CUDA 亚像素边缘提取 -> 链式轮廓导出
-//   -> processArcContours()（方向分类/重连/UNKNOWN 过滤）
+//   -> processArcContours()（方向分类/约束搜索与Kasa合并/极角排序）
 //   -> fitellipseImpl()（重心极角预筛/椭圆拟合/同心配对/结果输出）。
 // CPU 端细节分别位于 findcircle_arc.cpp 和 findcircle_fit.cpp。
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -68,22 +69,21 @@ constexpr int kEdgePointBorderPixels = 2;
 constexpr double kGradientComparisonEpsilonMultiplier = 1000.0;
 
 // ---- 弧段 GPU 重连参数 ----------------------------------------------------
-// 重连半径和 RMS 门槛由本次调用的 FindCircleParameters 传入 GPU。
-// 每条弧选 pre/next 时，自身 RMS 必须比单独拟合时下降；双方确认交给互反。
-// 单位 px；只排除浮点舍入造成的伪下降，不是相对改善比例。
-constexpr double kArcReconnectRmsImprovementEpsilonPixels = 1e-9;
-// 每条弧必须能独立拟合圆，至少需要三个非共线点。
+// Search distance is the largest permitted diameter. The shared target-radius
+// interval also gates the joint circle and downstream ellipse semi-axes.
+// Candidates must fit a common circle; endpoint tangent angles are not gated.
+// No standalone-RMS improvement is required: exact same-circle arcs must join.
+// At least three points per arc; only the combined fit must be non-degenerate.
 constexpr int kArcReconnectMinPoints = 3;
 // 平移并按联合 RMS 尺度归一化后，2x2 协方差行列式下限，无量纲。
 // 用于拒绝近共线的病态 Kasa 解，不是椭圆质量阈值。
 constexpr double kArcReconnectMinNormalizedDeterminant = 1e-10;
 // 联合点集方差的数值下限，px^2。
 constexpr double kArcReconnectMinVariance = 1e-12;
-// 一维 kernel 调度参数；pair kernel 使用 grid-stride 覆盖全部候选。
+// One-dimensional kernels cover the current group and its candidates.
 constexpr int kArcReconnectThreads = 128;
 constexpr int kArcReconnectMaxBlocks = 4096;
-static_assert(kArcReconnectRmsImprovementEpsilonPixels >= 0.0 &&
-                  kArcReconnectMinPoints >= 3 &&
+static_assert(kArcReconnectMinPoints >= 3 &&
                   kArcReconnectMinNormalizedDeterminant > 0.0 &&
                   kArcReconnectMinNormalizedDeterminant < 0.25 &&
                   kArcReconnectMinVariance > 0.0 &&
@@ -110,40 +110,58 @@ static_assert(kGradientComparisonEpsilonMultiplier > 0.0,
 
 namespace arc_reconnect_cuda {
 
-// 每弧中心化矩；每弧总权重相等，避免长弧掩盖短弧。
+// Centered moments and bounds; ordinary Kasa gives every measured point equal weight.
 struct Moments {
     double x, y, xx, xy, yy, xq, yq;
+    double minX, maxX, minY, maxY;
 };
 
-struct PairResidual {
-    double fromRms, toRms;
+struct ArcGroup {
+    int first, count;
+    ArcDirection direction;
+    bool closed;
 };
 
 __global__ void computeMoments(const double2* points,
-                              const GpuArcDescriptor* arcs,
-                              int count, Moments* moments)
+                              const GpuArcDescriptor* segments,
+                              const ArcGroup* groups, const int* next,
+                              int first, int count, Moments* moments)
 {
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x;
-         i < count; i += blockDim.x * gridDim.x) {
-        const GpuArcDescriptor arc = arcs[i];
+    for (int offset = blockIdx.x * blockDim.x + threadIdx.x;
+         offset < count; offset += blockDim.x * gridDim.x) {
+        const int i = first + offset;
+        const ArcGroup arc = groups[i];
         Moments m = {};
         if (arc.count >= kArcReconnectMinPoints && !arc.closed) {
-            const double2 origin = points[arc.begin];
-            for (int k = 0; k < arc.count; ++k) {
-                m.x += points[arc.begin + k].x - origin.x;
-                m.y += points[arc.begin + k].y - origin.y;
+            const double2 origin = points[segments[arc.first].begin];
+            m.minX = m.maxX = origin.x;
+            m.minY = m.maxY = origin.y;
+            for (int s = arc.first; s >= 0; s = next[s]) {
+                const auto segment = segments[s];
+                for (int k = 0; k < segment.count; ++k) {
+                    const auto p = points[segment.begin + k];
+                    m.x += p.x - origin.x;
+                    m.y += p.y - origin.y;
+                    m.minX = fmin(m.minX, p.x);
+                    m.maxX = fmax(m.maxX, p.x);
+                    m.minY = fmin(m.minY, p.y);
+                    m.maxY = fmax(m.maxY, p.y);
+                }
             }
             m.x = origin.x + m.x / arc.count;
             m.y = origin.y + m.y / arc.count;
-            for (int k = 0; k < arc.count; ++k) {
-                const double x = points[arc.begin + k].x - m.x;
-                const double y = points[arc.begin + k].y - m.y;
-                const double q = x * x + y * y;
-                m.xx += x * x;
-                m.xy += x * y;
-                m.yy += y * y;
-                m.xq += x * q;
-                m.yq += y * q;
+            for (int s = arc.first; s >= 0; s = next[s]) {
+                const auto segment = segments[s];
+                for (int k = 0; k < segment.count; ++k) {
+                    const double x = points[segment.begin + k].x - m.x;
+                    const double y = points[segment.begin + k].y - m.y;
+                    const double q = x * x + y * y;
+                    m.xx += x * x;
+                    m.xy += x * y;
+                    m.yy += y * y;
+                    m.xq += x * q;
+                    m.yq += y * q;
+                }
             }
             m.xx /= arc.count;
             m.xy /= arc.count;
@@ -162,21 +180,25 @@ __device__ bool compatible(ArcDirection a, ArcDirection b)
     return a == b || a == ArcDirection::Unknown || b == ArcDirection::Unknown;
 }
 
-__device__ double radialRms(const double2* points, GpuArcDescriptor arc,
+__device__ double radialRms(const double2* points, const GpuArcDescriptor* segments,
+                           const int* next, ArcGroup arc,
                            double meanX, double meanY, double scale,
                            double centerX, double centerY, double radius)
 {
     double sum = 0.0;
-    for (int k = 0; k < arc.count; ++k) {
-        const double x = (points[arc.begin + k].x - meanX) / scale - centerX;
-        const double y = (points[arc.begin + k].y - meanY) / scale - centerY;
-        const double residual = scale * (hypot(x, y) - radius);
-        sum += residual * residual;
+    for (int s = arc.first; s >= 0; s = next[s]) {
+        const auto segment = segments[s];
+        for (int k = 0; k < segment.count; ++k) {
+            const double x = (points[segment.begin + k].x - meanX) / scale - centerX;
+            const double y = (points[segment.begin + k].y - meanY) / scale - centerY;
+            const double residual = scale * (hypot(x, y) - radius);
+            sum += residual * residual;
+        }
     }
     return sqrt(sum / arc.count);
 }
 
-// 输入均为中心化矩。独立圆和联合圆使用相同的归一化与退化判据。
+// The joint circle is solved from normalized central moments.
 __device__ bool fitCircle(double xx, double xy, double yy, double tx, double ty,
                           double& scale, double& centerX, double& centerY,
                           double& radius)
@@ -200,149 +222,66 @@ __device__ bool fitCircle(double xx, double xy, double yy, double tx, double ty,
     return isfinite(centerX) && isfinite(centerY) && isfinite(radius);
 }
 
-__global__ void computeBaselineRms(const double2* points, const GpuArcDescriptor* arcs,
-                                   const Moments* moments, int count, double* baseline)
+__device__ GpuArcFit fitCandidate(const double2* points,
+                                const GpuArcDescriptor* segments, const int* next,
+                                ArcGroup a, ArcGroup b,
+                                Moments ma, Moments mb, double searchDistance,
+                                double maxRms, double minRadius, double maxRadius)
 {
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x;
-         i < count; i += blockDim.x * gridDim.x) {
-        baseline[i] = CUDART_INF;
-        const auto a = arcs[i];
-        if (a.closed || a.count < kArcReconnectMinPoints) continue;
-        const auto m = moments[i];
-        double scale, cx, cy, radius;
-        if (fitCircle(m.xx, m.xy, m.yy, m.xq, m.yq, scale, cx, cy, radius)) {
-            const double rms = radialRms(points, a, m.x, m.y, scale, cx, cy, radius);
-            if (isfinite(rms)) baseline[i] = rms;
-        }
-    }
-}
-
-__device__ PairResidual pairScore(const double2* points,
-                           GpuArcDescriptor a, GpuArcDescriptor b,
-                           Moments ma, Moments mb, double reconnectRadius)
-{
-    const PairResidual rejected = {CUDART_INF, CUDART_INF};
-    if (a.closed || b.closed ||
-        a.count < kArcReconnectMinPoints || b.count < kArcReconnectMinPoints ||
-        !compatible(a.direction, b.direction))
+    const GpuArcFit rejected = {0.0, 0.0, 0.0, CUDART_INF};
+    if (a.closed || b.closed || a.count < kArcReconnectMinPoints ||
+        b.count < kArcReconnectMinPoints || !compatible(a.direction, b.direction))
         return rejected;
+    // Conservative range search using point-set bounds, independent of endpoints.
+    const double dx = fmax(0.0, fmax(ma.minX - mb.maxX, mb.minX - ma.maxX));
+    const double dy = fmax(0.0, fmax(ma.minY - mb.maxY, mb.minY - ma.maxY));
+    if (hypot(dx, dy) > searchDistance) return rejected;
 
-    const double dx = points[a.begin + a.count - 1].x - points[b.begin].x;
-    const double dy = points[a.begin + a.count - 1].y - points[b.begin].y;
-    if (dx * dx + dy * dy >
-        reconnectRadius * reconnectRadius)
-        return rejected;
-
-    // 等弧权重 Kasa：min 1/(2Na) Σa F² + 1/(2Nb) Σb F²。
-    // 关于联合均值中心化后，常数项=-E[x²+y²]；剩余两未知量解2x2系统，
-    // 与完整3x3 Kasa正规方程等价。按联合RMS尺度归一化以改善条件数。
-    const double deltaX = 0.5 * (ma.x - mb.x);
-    const double deltaY = 0.5 * (ma.y - mb.y);
-    const double xx = 0.5 * (ma.xx + mb.xx) + deltaX * deltaX;
-    const double xy = 0.5 * (ma.xy + mb.xy) + deltaX * deltaY;
-    const double yy = 0.5 * (ma.yy + mb.yy) + deltaY * deltaY;
-    const double traceDifference = ma.xx + ma.yy - mb.xx - mb.yy;
-    const double tx = (0.5 * (ma.xq + mb.xq) +
-        0.5 * deltaX * traceDifference +
-        (ma.xx - mb.xx) * deltaX + (ma.xy - mb.xy) * deltaY);
-    const double ty = (0.5 * (ma.yq + mb.yq) +
-        0.5 * deltaY * traceDifference +
-        (ma.xy - mb.xy) * deltaX + (ma.yy - mb.yy) * deltaY);
+    const double wa = static_cast<double>(a.count) / (static_cast<double>(a.count) + b.count);
+    const double wb = 1.0 - wa;
+    const double meanX = ma.x + wb * (mb.x - ma.x);
+    const double meanY = ma.y + wb * (mb.y - ma.y);
+    const double ax = ma.x - meanX, ay = ma.y - meanY;
+    const double bx = mb.x - meanX, by = mb.y - meanY;
+    const double xx = wa * (ma.xx + ax * ax) + wb * (mb.xx + bx * bx);
+    const double xy = wa * (ma.xy + ax * ay) + wb * (mb.xy + bx * by);
+    const double yy = wa * (ma.yy + ay * ay) + wb * (mb.yy + by * by);
+    const double tx = wa * (ma.xq + ax * (ma.xx + ma.yy) +
+        2.0 * (ma.xx * ax + ma.xy * ay) + ax * (ax * ax + ay * ay)) +
+        wb * (mb.xq + bx * (mb.xx + mb.yy) +
+        2.0 * (mb.xx * bx + mb.xy * by) + bx * (bx * bx + by * by));
+    const double ty = wa * (ma.yq + ay * (ma.xx + ma.yy) +
+        2.0 * (ma.xy * ax + ma.yy * ay) + ay * (ax * ax + ay * ay)) +
+        wb * (mb.yq + by * (mb.xx + mb.yy) +
+        2.0 * (mb.xy * bx + mb.yy * by) + by * (bx * bx + by * by));
     double scale, centerX, centerY, radius;
-    if (!fitCircle(xx, xy, yy, tx, ty, scale, centerX, centerY, radius))
+    if (!fitCircle(xx, xy, yy, tx, ty, scale, centerX, centerY, radius)) return rejected;
+    const double radiusPixels = scale * radius;
+    const double tolerance = 1e-9 * fmax(1.0, isfinite(maxRadius) ? maxRadius : radiusPixels);
+    if (radiusPixels < minRadius - tolerance || radiusPixels > maxRadius + tolerance)
         return rejected;
-    const double meanX = ma.x - deltaX;
-    const double meanY = ma.y - deltaY;
-    const double ea = radialRms(points, a, meanX, meanY, scale, centerX, centerY, radius);
-    const double eb = radialRms(points, b, meanX, meanY, scale, centerX, centerY, radius);
-    if (!isfinite(ea) || !isfinite(eb))
-        return rejected;
-    return {ea, eb};
+    const double ea = radialRms(points, segments, next, a, meanX, meanY, scale, centerX, centerY, radius);
+    const double eb = radialRms(points, segments, next, b, meanX, meanY, scale, centerX, centerY, radius);
+    // Retain the existing RMS acceptance metric: both the whole current group
+    // and the candidate must agree with this one jointly fitted circle.
+    const double rms = fmax(ea, eb);
+    if (!isfinite(ea) || !isfinite(eb) || !isfinite(rms) || rms > maxRms) return rejected;
+    return {meanX + scale * centerX, meanY + scale * centerY, radiusPixels, rms};
 }
 
-__global__ void scorePairs(const double2* points, const GpuArcDescriptor* arcs,
-                          const Moments* moments, int count, PairResidual* scores, double reconnectRadius)
-{
-    const size_t total = static_cast<size_t>(count) * count;
-    for (size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         index < total; index += static_cast<size_t>(blockDim.x) * gridDim.x) {
-        const int from = static_cast<int>(index / count);
-        const int to = static_cast<int>(index % count);
-        scores[index] = from == to ? PairResidual{CUDART_INF, CUDART_INF} :
-            pairScore(points, arcs[from], arcs[to], moments[from], moments[to], reconnectRadius);
-    }
-}
-
-__global__ void selectBest(const PairResidual* scores, const double* baseline,
-                           int count, int* next, int* previous, double maxRms)
+__global__ void fitCandidates(const double2* points, const GpuArcDescriptor* segments,
+                             const ArcGroup* groups, const int* next,
+                             const Moments* moments, int source,
+                             const int* candidates, int count, GpuArcFit* fits,
+                             double searchDistance, double maxRms,
+                             double minRadius, double maxRadius)
 {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x;
          i < count; i += blockDim.x * gridDim.x) {
-        double outgoing = CUDART_INF, incoming = CUDART_INF;
-        int n = -1, p = -1;
-        // 只检查当前弧自身的改善，不预判对方是否同意；之后由互反筛选确认。
-        // 同分保留较小编号；两端复用同一联合拟合，无需重复求圆。
-        for (int j = 0; j < count; ++j) {
-            const double a = scores[static_cast<size_t>(i) * count + j].fromRms;
-            const double b = scores[static_cast<size_t>(j) * count + i].toRms;
-            if (isfinite(baseline[i]) &&
-                baseline[i] - a > kArcReconnectRmsImprovementEpsilonPixels &&
-                a <= maxRms && a < outgoing) {
-                outgoing = a; n = j;
-            }
-            if (isfinite(baseline[i]) &&
-                baseline[i] - b > kArcReconnectRmsImprovementEpsilonPixels &&
-                b <= maxRms && b < incoming) {
-                incoming = b; p = j;
-            }
-        }
-        next[i] = n;
-        previous[i] = p;
-    }
-}
-
-__device__ bool keepReciprocalEdge(int from, int to, int count,
-                                  const GpuArcDescriptor* arcs, const PairResidual* scores,
-                                  const int* next, const int* previous)
-{
-    if (from < 0 || to < 0 || next[from] != to || previous[to] != from)
-        return false;
-    const int unknown = arcs[from].direction == ArcDirection::Unknown ? from :
-        (arcs[to].direction == ArcDirection::Unknown ? to : -1);
-    if (unknown < 0) return true;
-    const int p = previous[unknown], n = next[unknown];
-    if (p < 0 || n < 0 || next[p] != unknown || previous[n] != unknown ||
-        arcs[p].direction == arcs[n].direction)
-        return true;
-
-    // UNKNOWN-UNKNOWN 已禁配，两侧必为已知方向。冲突时只删除较差边。
-    // 同分按有向边(from,to)字典序；两端使用完全相同的判据。
-    const auto incomingPair = scores[static_cast<size_t>(p) * count + unknown];
-    const auto outgoingPair = scores[static_cast<size_t>(unknown) * count + n];
-    const double incoming = fmax(incomingPair.fromRms, incomingPair.toRms);
-    const double outgoing = fmax(outgoingPair.fromRms, outgoingPair.toRms);
-    const bool keepIncoming = incoming < outgoing ||
-        (incoming == outgoing && p < unknown);
-    return keepIncoming ? to == unknown : from == unknown;
-}
-
-__global__ void filterLinks(const GpuArcDescriptor* arcs, const PairResidual* scores,
-                           int count, const int* next, const int* previous,
-                           int* finalNext, int* finalPrevious, double* finalScore)
-{
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x;
-         i < count; i += blockDim.x * gridDim.x) {
-        const int n = next[i], p = previous[i];
-        const bool keepNext = keepReciprocalEdge(i, n, count, arcs, scores, next, previous);
-        finalNext[i] = keepNext ? n : -1;
-        finalPrevious[i] =
-            keepReciprocalEdge(p, i, count, arcs, scores, next, previous) ? p : -1;
-        if (keepNext) {
-            const auto pair = scores[static_cast<size_t>(i) * count + n];
-            finalScore[i] = fmax(pair.fromRms, pair.toRms);
-        } else {
-            finalScore[i] = CUDART_INF;
-        }
+        const int target = candidates[i];
+        fits[i] = fitCandidate(points, segments, next, groups[source], groups[target],
+                          moments[source], moments[target],
+                         searchDistance, maxRms, minRadius, maxRadius);
     }
 }
 
@@ -355,17 +294,32 @@ void checked(cudaError_t error, const char* operation)
 
 template<class T> class DeviceBuffer {
 public:
-    explicit DeviceBuffer(size_t count) {
-        if (count > std::numeric_limits<size_t>::max() / sizeof(T))
+    DeviceBuffer() = default;
+    bool reserve(size_t count) {
+        if (count <= capacity_) return false;
+        const size_t limit = (std::numeric_limits<size_t>::max)() / sizeof(T);
+        if (count > limit)
             throw std::length_error("GPU arc reconnect buffer overflow");
-        checked(cudaMalloc(reinterpret_cast<void**>(&data_), count * sizeof(T)), "allocate");
+        const size_t capacity = (std::max)(count, capacity_ <= limit / 2 ? capacity_ * 2 : limit);
+        T* replacement = nullptr;
+        checked(cudaMalloc(reinterpret_cast<void**>(&replacement), capacity * sizeof(T)), "allocate");
+        if (data_) cudaFree(data_);
+        data_ = replacement;
+        capacity_ = capacity;
+        return true;
     }
-    ~DeviceBuffer() { if (data_) cudaFree(data_); }
+    ~DeviceBuffer() { release(); }
+    void release() noexcept {
+        if (data_) cudaFree(data_);
+        data_ = nullptr;
+        capacity_ = 0;
+    }
     DeviceBuffer(const DeviceBuffer&) = delete;
     DeviceBuffer& operator=(const DeviceBuffer&) = delete;
     T* get() const { return data_; }
 private:
     T* data_ = nullptr;
+    size_t capacity_ = 0;
 };
 
 int blocksFor(size_t count)
@@ -376,77 +330,172 @@ int blocksFor(size_t count)
 
 } // namespace arc_reconnect_cuda
 
-GpuArcLinks findcircle_internal::reconnectArcsGpu(
-    const std::vector<cv::Point2d>& points,
-    const std::vector<GpuArcDescriptor>& arcs,
-    const FindCircleParameters& parameters)
-{
-    using namespace arc_reconnect_cuda;
-    GpuArcLinks result;
-    result.previous.assign(arcs.size(), -1);
-    result.next.assign(arcs.size(), -1);
-    result.nextScore.assign(arcs.size(), std::numeric_limits<double>::infinity());
-    if (arcs.empty()) return result;
-    if (arcs.size() > static_cast<size_t>(std::numeric_limits<int>::max()) ||
-        points.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
-        throw std::length_error("GPU arc reconnect input exceeds int indexing");
-    int openCount = 0;
-    for (const GpuArcDescriptor& a : arcs) {
-        if (a.begin < 0 || a.count < 0 || static_cast<size_t>(a.begin) > points.size() ||
-            static_cast<size_t>(a.count) > points.size() - static_cast<size_t>(a.begin) ||
-            (a.direction != ArcDirection::Unknown && a.direction != ArcDirection::Clockwise &&
-             a.direction != ArcDirection::CounterClockwise))
-            throw std::invalid_argument("Invalid GPU arc descriptor");
-        if (!a.closed && a.count >= kArcReconnectMinPoints) ++openCount;
+namespace findcircle_internal {
+using namespace arc_reconnect_cuda;
+
+struct GpuArcWorkspace::Impl {
+    int device = -1;
+    cudaStream_t stream = nullptr;
+    DeviceBuffer<double2> points;
+    DeviceBuffer<GpuArcDescriptor> segments;
+    DeviceBuffer<ArcGroup> groups;
+    DeviceBuffer<int> next, candidates;
+    DeviceBuffer<arc_reconnect_cuda::Moments> moments;
+    DeviceBuffer<GpuArcFit> fits;
+    // Keep host copy sources alive until asynchronous transfers complete.
+    std::vector<double2> hostPoints;
+    std::vector<GpuArcDescriptor> hostSegments;
+    std::vector<ArcGroup> hostGroups;
+    std::vector<int> hostNext, tails, hostCandidates;
+    std::vector<unsigned char> active;
+    GpuArcWorkspaceStats counters;
+
+    Impl() {
+        checked(cudaGetDevice(&device), "get device");
+        checked(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create stream");
     }
-    std::vector<double2> packedPoints;
-    packedPoints.reserve(points.size());
-    for (const cv::Point2d& p : points) {
+    ~Impl() {
+        int previous = device;
+        const bool restore = cudaGetDevice(&previous) == cudaSuccess && previous != device;
+        if (restore) cudaSetDevice(device);
+        if (stream) cudaStreamSynchronize(stream);
+        points.release(); segments.release(); groups.release(); next.release();
+        candidates.release(); moments.release(); fits.release();
+        if (stream) cudaStreamDestroy(stream);
+        if (restore) cudaSetDevice(previous);
+    }
+    template<class T> void upload(T* destination, const T* source, size_t count) {
+        if (!count) return;
+        checked(cudaMemcpyAsync(destination, source, count * sizeof(T),
+                                cudaMemcpyHostToDevice, stream), "upload frame/update");
+        counters.uploadedBytes += count * sizeof(T);
+    }
+    void requireGroup(int id) const {
+        if (id < 0 || static_cast<size_t>(id) >= hostGroups.size() || !active[id])
+            throw std::invalid_argument("Invalid or inactive GPU arc group");
+    }
+};
+
+GpuArcWorkspace::GpuArcWorkspace() = default;
+GpuArcWorkspace::~GpuArcWorkspace() = default;
+
+void GpuArcWorkspace::beginFrame(const std::vector<cv::Point2d>& points,
+                                const std::vector<GpuArcDescriptor>& arcs)
+{
+    if (arcs.size() > static_cast<size_t>((std::numeric_limits<int>::max)()) ||
+        points.size() > static_cast<size_t>((std::numeric_limits<int>::max)()))
+        throw std::length_error("GPU arc fit input exceeds int indexing");
+    for (const auto& arc : arcs) {
+        if (arc.begin < 0 || arc.count < 0 || static_cast<size_t>(arc.begin) > points.size() ||
+            static_cast<size_t>(arc.count) > points.size() - static_cast<size_t>(arc.begin) ||
+            (arc.direction != ArcDirection::Unknown && arc.direction != ArcDirection::Clockwise &&
+             arc.direction != ArcDirection::CounterClockwise))
+            throw std::invalid_argument("Invalid GPU arc descriptor");
+    }
+    int device = -1;
+    checked(cudaGetDevice(&device), "get device");
+    if (!impl_ || impl_->device != device) impl_ = std::make_unique<Impl>();
+    auto& w = *impl_;
+    checked(cudaStreamSynchronize(w.stream), "finish previous frame");
+    w.counters = {};
+    w.hostPoints.clear();
+    w.hostPoints.reserve(points.size());
+    for (const auto& p : points) {
         if (!std::isfinite(p.x) || !std::isfinite(p.y))
             throw std::invalid_argument("Non-finite GPU arc point");
-        packedPoints.push_back(make_double2(p.x, p.y));
+        w.hostPoints.push_back(make_double2(p.x, p.y));
     }
-    if (openCount < 2) return result;
-    const size_t count = arcs.size();
-    if (count > std::numeric_limits<size_t>::max() / count / sizeof(PairResidual))
-        throw std::length_error("GPU arc reconnect score matrix overflow");
-    const size_t pairCount = count * count;
-    DeviceBuffer<double2> dp(points.size());
-    DeviceBuffer<GpuArcDescriptor> da(count);
-    DeviceBuffer<arc_reconnect_cuda::Moments> dm(count);
-    DeviceBuffer<double> baseline(count), finalScore(count);
-    DeviceBuffer<PairResidual> scores(pairCount);
-    DeviceBuffer<int> next(count), previous(count), finalNext(count), finalPrevious(count);
-    checked(cudaMemcpy(dp.get(), packedPoints.data(), packedPoints.size() * sizeof(double2),
-                       cudaMemcpyHostToDevice), "copy points");
-    checked(cudaMemcpy(da.get(), arcs.data(), count * sizeof(GpuArcDescriptor),
-                       cudaMemcpyHostToDevice), "copy arcs");
-    const int arcBlocks = blocksFor(count);
-    computeMoments<<<arcBlocks, kArcReconnectThreads>>>(dp.get(), da.get(),
-        static_cast<int>(count), dm.get());
-    checked(cudaGetLastError(), "moments launch");
-    computeBaselineRms<<<arcBlocks, kArcReconnectThreads>>>(dp.get(), da.get(), dm.get(),
-        static_cast<int>(count), baseline.get());
-    checked(cudaGetLastError(), "baseline RMS launch");
-    scorePairs<<<blocksFor(pairCount), kArcReconnectThreads>>>(dp.get(), da.get(), dm.get(),
-        static_cast<int>(count), scores.get(), parameters.reconnectRadius);
-    checked(cudaGetLastError(), "score launch");
-    selectBest<<<arcBlocks, kArcReconnectThreads>>>(scores.get(), baseline.get(),
-        static_cast<int>(count), next.get(), previous.get(), parameters.reconnectMaxRms);
-    checked(cudaGetLastError(), "selection launch");
-    filterLinks<<<arcBlocks, kArcReconnectThreads>>>(da.get(), scores.get(),
-        static_cast<int>(count), next.get(), previous.get(),
-        finalNext.get(), finalPrevious.get(), finalScore.get());
-    checked(cudaGetLastError(), "filter launch");
-    // 同一默认流中的 kernel 按序；阻塞 D2H 同时检查运行期错误。
-    checked(cudaMemcpy(result.next.data(), finalNext.get(), count * sizeof(int),
-                       cudaMemcpyDeviceToHost), "copy next");
-    checked(cudaMemcpy(result.previous.data(), finalPrevious.get(), count * sizeof(int),
-                       cudaMemcpyDeviceToHost), "copy previous");
-    checked(cudaMemcpy(result.nextScore.data(), finalScore.get(), count * sizeof(double),
-                       cudaMemcpyDeviceToHost), "copy scores");
+    w.hostSegments = arcs;
+    w.hostGroups.resize(arcs.size());
+    w.hostNext.assign(arcs.size(), -1);
+    w.tails.resize(arcs.size());
+    w.active.assign(arcs.size(), 1);
+    for (int i = 0; i < static_cast<int>(arcs.size()); ++i) {
+        w.hostGroups[i] = {i, arcs[i].count, arcs[i].direction, arcs[i].closed};
+        w.tails[i] = i;
+    }
+    w.counters.allocations += w.points.reserve(points.size());
+    w.counters.allocations += w.segments.reserve(arcs.size());
+    w.counters.allocations += w.groups.reserve(arcs.size());
+    w.counters.allocations += w.next.reserve(arcs.size());
+    w.counters.allocations += w.candidates.reserve(arcs.size());
+    w.counters.allocations += w.moments.reserve(arcs.size());
+    w.counters.allocations += w.fits.reserve(arcs.size());
+    w.upload(w.points.get(), w.hostPoints.data(), points.size());
+    w.upload(w.segments.get(), w.hostSegments.data(), arcs.size());
+    w.upload(w.groups.get(), w.hostGroups.data(), arcs.size());
+    w.upload(w.next.get(), w.hostNext.data(), arcs.size());
+    if (!arcs.empty()) {
+        computeMoments<<<blocksFor(arcs.size()), kArcReconnectThreads, 0, w.stream>>>(
+            w.points.get(), w.segments.get(), w.groups.get(), w.next.get(),
+            0, static_cast<int>(arcs.size()), w.moments.get());
+        checked(cudaGetLastError(), "initial moments launch");
+    }
+}
+
+std::vector<GpuArcFit> GpuArcWorkspace::fitCandidates(
+    int source, const std::vector<int>& candidates, const FindCircleParameters& parameters)
+{
+    if (!impl_) throw std::logic_error("GPU arc frame not initialized");
+    auto& w = *impl_;
+    w.requireGroup(source);
+    if (candidates.size() > w.hostGroups.size())
+        throw std::length_error("Too many GPU arc candidates");
+    for (int target : candidates) {
+        w.requireGroup(target);
+        if (target == source) throw std::invalid_argument("Arc cannot match itself");
+    }
+    std::vector<GpuArcFit> result(candidates.size());
+    if (candidates.empty()) return result;
+    w.hostCandidates = candidates;
+    w.upload(w.candidates.get(), w.hostCandidates.data(), candidates.size());
+    arc_reconnect_cuda::fitCandidates<<<blocksFor(candidates.size()), kArcReconnectThreads, 0, w.stream>>>(
+        w.points.get(), w.segments.get(), w.groups.get(), w.next.get(), w.moments.get(),
+        source, w.candidates.get(), static_cast<int>(candidates.size()), w.fits.get(),
+        parameters.enableMaxSemiAxis ? 2.0 * parameters.maxSemiAxis : std::numeric_limits<double>::infinity(),
+        parameters.reconnectMaxRms,
+        parameters.enableMinSemiAxis ? parameters.minSemiAxis : 0.0,
+        parameters.enableMaxSemiAxis ? parameters.maxSemiAxis : std::numeric_limits<double>::infinity());
+    checked(cudaGetLastError(), "candidate fit launch");
+    checked(cudaMemcpyAsync(result.data(), w.fits.get(), result.size() * sizeof(GpuArcFit),
+                            cudaMemcpyDeviceToHost, w.stream), "copy candidate fits");
+    checked(cudaStreamSynchronize(w.stream), "finish candidate fits");
+    w.counters.candidateFits += candidates.size();
     return result;
 }
+
+void GpuArcWorkspace::mergeGroups(int destination, int source)
+{
+    if (!impl_) throw std::logic_error("GPU arc frame not initialized");
+    auto& w = *impl_;
+    w.requireGroup(destination);
+    w.requireGroup(source);
+    if (destination == source) throw std::invalid_argument("Arc cannot merge itself");
+    auto& a = w.hostGroups[destination];
+    const auto& b = w.hostGroups[source];
+    if (a.count > (std::numeric_limits<int>::max)() - b.count)
+        throw std::length_error("GPU arc group point count overflow");
+    const int tail = w.tails[destination];
+    w.hostNext[tail] = b.first;
+    w.tails[destination] = w.tails[source];
+    a.count += b.count;
+    if (a.direction == ArcDirection::Unknown) a.direction = b.direction;
+    w.active[source] = 0;
+    w.upload(w.next.get() + tail, w.hostNext.data() + tail, 1);
+    w.upload(w.groups.get() + destination, w.hostGroups.data() + destination, 1);
+    // Recompute only this group, preserving the original point accumulation
+    // order rather than introducing rounding differences with algebraic merges.
+    computeMoments<<<1, 1, 0, w.stream>>>(w.points.get(), w.segments.get(),
+        w.groups.get(), w.next.get(), destination, 1, w.moments.get());
+    checked(cudaGetLastError(), "merged moments launch");
+}
+
+GpuArcWorkspaceStats GpuArcWorkspace::stats() const
+{
+    return impl_ ? impl_->counters : GpuArcWorkspaceStats{};
+}
+
+} // namespace findcircle_internal
 
 // 计算 a > b ，考虑由于双精度数表示引起的舍入误差
 __device__
@@ -464,7 +513,8 @@ __device__
 }
 
 __device__
-    double chain(int from, int to, double* Ex, double* Ey, double* Gx, double* Gy, int rows, int cols) {
+    double chain(int from, int to, double* Ex, double* Ey, double* Gx, double* Gy,
+                 int rows, int cols) {
     double dx, dy;
 
     // 检查点是否不同且有效边缘点，否则返回无效链接
@@ -480,16 +530,18 @@ __device__
 
     dx = Ex[to] - Ex[from];
     dy = Ey[to] - Ey[from];
-    if ((Gy[from] * dx - Gx[from] * dy) * (Gy[to] * dx - Gx[to] * dy) <= 0.0) {
-        // 梯度角度不兼容，不是有效的链接
+    const double length = hypot(dx, dy);
+    const double fromNorm = hypot(Gx[from], Gy[from]);
+    const double toNorm = hypot(Gx[to], Gy[to]);
+    if (length <= 1e-12 || fromNorm <= 1e-12 || toNorm <= 1e-12)
         return 0.0;
-    }
-    if ((Gy[from] * dx - Gx[from] * dy) >= 0.0) {//叉乘，判断夹角是否小于90°
-        return  1.0 / dist(Ex[from], Ey[from], Ex[to], Ey[to]);	// 前向链路
-    }
-    else {
-        return -1.0 / dist(Ex[from], Ey[from], Ex[to], Ey[to]);	// 后向链路
-    }
+    const double first = (Gy[from] * dx - Gx[from] * dy) / (fromNorm * length);
+    const double second = (Gy[to] * dx - Gx[to] * dy) / (toNorm * length);
+    if (first * second <= 0.0) return 0.0;
+    // Keep the original forward/backward convention and a soft alignment
+    // preference, without an angle cutoff.
+    const double score = fabs(first * second) / length;
+    return first > 0.0 ? score : -score;
 }
 
 // 计算长度为 n、标准差西格玛并以值平均值为中心的高斯核。
@@ -641,7 +693,8 @@ __global__
 
 // 边缘点链
 __global__
-    void cu_chain_edge_points(int* next, int* prev, double* Ex, double* Ey, double* Gx, double* Gy, int rows, int cols) {
+    void cu_chain_edge_points(int* next, int* prev, double* Ex, double* Ey, double* Gx, double* Gy,
+                              int rows, int cols) {
     int x, y, i, j, alt;
     int dx, dy, to;
 
@@ -671,7 +724,7 @@ __global__
                      j <= kChainSearchRadiusPixels; j++) {
                     to = x + i + (y + j) * rows; // 要链接的候选边缘点
 
-                    double s = chain(from, to, Ex, Ey, Gx, Gy, rows, cols);  //得分 from-to
+                    double s = chain(from, to, Ex, Ey, Gx, Gy, rows, cols);
 
                     if (s > fwd_s) { // 发现更好的正向链接
                         fwd_s = s;
@@ -696,7 +749,8 @@ __global__
 
 
 __global__
-    void cu_cut_edge_points(int* next, int* prev, double* Ex, double* Ey, double* Gx, double* Gy, int rows, int cols) {
+    void cu_cut_edge_points(int* next, int* prev, double* Ex, double* Ey, double* Gx, double* Gy,
+                            int rows, int cols) {
     int x, y, i, j, alt;
     int dx, dy, to;
 
@@ -721,7 +775,10 @@ __global__
                         to = x + i + (y + j) * rows;
                         if (next[to] == center) {
                             if (temp_next >= 0) {
-                                if (chain(center, to, Ex, Ey, Gx, Gy, rows, cols) > chain(center, temp_next, Ex, Ey, Gx, Gy, rows, cols)) {
+                                // Compare magnitude: incoming links have a
+                                // negative score when viewed from the center.
+                                if (fabs(chain(center, to, Ex, Ey, Gx, Gy, rows, cols)) >
+                                    fabs(chain(center, temp_next, Ex, Ey, Gx, Gy, rows, cols))) {
                                     next[temp_next] = -1;
                                     temp_next = to;
                                 }
@@ -736,7 +793,8 @@ __global__
 
                         if (prev[to] == center) {
                             if (temp_prev >= 0) {
-                                if (chain(center, to, Ex, Ey, Gx, Gy, rows, cols) < chain(center, temp_prev, Ex, Ey, Gx, Gy, rows, cols)) {
+                                if (fabs(chain(center, to, Ex, Ey, Gx, Gy, rows, cols)) >
+                                    fabs(chain(center, temp_prev, Ex, Ey, Gx, Gy, rows, cols))) {
                                     prev[temp_prev] = -1;
                                     temp_prev = to;
                                 }
@@ -952,10 +1010,8 @@ void list_chained_edge_points(double** x, double** y, int* N, int** curve_limits
 
         const int chainPointCount = static_cast<int>(chainIndices.size());
         if (malformedCycle ||
-            chainPointCount <
-                parameters.minExportedContourPoints ||
-            chainPointCount >
-                parameters.maxExportedContourPoints) {
+            (parameters.enableMinContourPoints && chainPointCount < parameters.minExportedContourPoints) ||
+            (parameters.enableMaxContourPoints && chainPointCount > parameters.maxExportedContourPoints)) {
             continue;
         }
 
@@ -1000,12 +1056,14 @@ void devernayImpl(double** x, double** y, int* N, int** curve_limits,
     double exportMs = 0.0;
     double cleanupMs = 0.0;
 
+    if (!options.parameters.enableGaussianSmoothing) sigma = 0.0;
+    if (!options.parameters.enableEdgeThresholds) th_high = th_low = 0.0;
     if (th_high < th_low) {
         std::swap(th_high, th_low);
     }
     // 计时行始终使用帧号；只有 TEST 模式会把同一帧号用于调试文件名。
-    static int debug_frame_id = 0;
-    int frame_id = debug_frame_id++;
+    static std::atomic<int> debugFrameId{0};
+    const int frame_id = debugFrameId.fetch_add(1, std::memory_order_relaxed);
 
     // 高斯核截断半径由本次运行的 sigma 与尾部衰减量共同决定。
     const double precision =
@@ -1041,7 +1099,7 @@ void devernayImpl(double** x, double** y, int* N, int** curve_limits,
     uchar* img;//类型为uchar（无符号字符），每个字节存储一个像素的灰度值
     cudaMalloc(&img, (cols * rows * sizeof(uchar)));
     double* kernel;//用于存储高斯滤波器的系数
-    cudaMalloc(&kernel, (cols * rows * sizeof(double)));
+    cudaMalloc(&kernel, n * sizeof(double));
     double* tmp;//在复杂的图像处理算法中，临时存储区可避免多次内存分配
     cudaMalloc(&tmp, (cols * rows * sizeof(double)));
     uchar* gaussK;//高斯滤波结果
@@ -1147,9 +1205,11 @@ void devernayImpl(double** x, double** y, int* N, int** curve_limits,
         stageStart = now;
     }
     cudaDeviceSynchronize();
-    cu_chain_edge_points << <numberOfBlocks, threadsPerBlock, threadsPerBlock.x* threadsPerBlock.y * sizeof(uchar), stream >> > (next, prev, Ex, Ey, Gx, Gy, cols, rows);
+    cu_chain_edge_points << <numberOfBlocks, threadsPerBlock, threadsPerBlock.x* threadsPerBlock.y * sizeof(uchar), stream >> >
+        (next, prev, Ex, Ey, Gx, Gy, cols, rows);
     cudaDeviceSynchronize();
-    cu_cut_edge_points << <numberOfBlocks, threadsPerBlock, threadsPerBlock.x* threadsPerBlock.y * sizeof(uchar), stream >> > (next, prev, Ex, Ey, Gx, Gy, cols, rows);
+    cu_cut_edge_points << <numberOfBlocks, threadsPerBlock, threadsPerBlock.x* threadsPerBlock.y * sizeof(uchar), stream >> >
+        (next, prev, Ex, Ey, Gx, Gy, cols, rows);
     cudaDeviceSynchronize();
     // 局部冲突消解只限制了入边/出边数量，未必保证两端互相承认。
     // 在双阈值沿链传播前，逐节点删除自己的非互反 next/prev。

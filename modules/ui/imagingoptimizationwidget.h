@@ -4,6 +4,7 @@
 #include <memory>
 #include <QJsonObject>
 #include <QRect>
+#include <QVector>
 #include "autoimaging.h"
 #include <array>
 class ImagingOptimizationWorker;
@@ -17,6 +18,7 @@ class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
 class QProgressBar;
+class QPushButton;
 class QThread;
 class QSpinBox;
 class QTableWidget;
@@ -39,6 +41,7 @@ signals:
     void summaryReady(const QString& summary);
     void roiChanged(const QRect& left, const QRect& right, int afIndex);
 private:
+    friend struct ImagingOptimizationTestAccess;
     void scanLenses();
     bool collectParameters(autoimaging::OptimizationParameters* parameters);
     void restoreCapture();
@@ -50,6 +53,9 @@ private:
     void requestStop();
     bool prepareContinuousCapture(QString* error);
     void appendLog(const QString& message);
+    void appendSample(const QJsonObject& sample);
+    void finishSampling(const QString& runId, const QString& outcome, qint64 elapsedMs);
+    void exportSamples();
     void updateUiState();
     void finishThread(QThread* thread);
     std::array<CameraController*, 2> cameras_{};
@@ -61,6 +67,7 @@ private:
     QVBoxLayout* deviceLayout_ = nullptr;
     QStackedWidget* stages_ = nullptr;
     QComboBox* stageSelector_ = nullptr;
+    QComboBox* afSearchMethod_ = nullptr;
     QWidget* profileControls_ = nullptr;
     QDoubleSpinBox *minimumExposureSpin_ = nullptr, *maximumExposureSpin_ = nullptr, *gammaSpin_ = nullptr, *roiRatioSpin_ = nullptr;
     QSpinBox *irisOpenSpin_ = nullptr, *irisClosedSpin_ = nullptr, *shortAnchorSpin_ = nullptr, *teleAnchorSpin_ = nullptr;
@@ -73,6 +80,10 @@ private:
     QProgressBar* progressBar_ = nullptr;
     QLabel* statusLabel_ = nullptr;
     QPlainTextEdit* logEdit_ = nullptr;
+    QTableWidget* sampleTable_ = nullptr;
+    QPushButton* exportSamplesButton_ = nullptr;
+    QLabel* sampleCountLabel_ = nullptr;
+    QVector<QJsonObject> samples_;
     std::shared_ptr<OptimizationFrameBuffer> frameBuffer_;
     QThread* workerThread_ = nullptr;
     bool running_ = false;

@@ -19,6 +19,57 @@ struct PointDescriptor
     std::vector<double> cyclicAngleGaps;
 };
 
+struct EpipolarLine
+{
+    cv::Vec3d coefficients;
+    double normalSquared;
+};
+
+bool stereoFundamentalMatrix(const StereoMatchContext& stereo, cv::Matx33d& fundamental)
+{
+    const cv::Matx34d left(stereo.projectionLeft.data());
+    const cv::Matx34d right(stereo.projectionRight.data());
+    bool invertible = false;
+    const auto leftInverse = left.get_minor<3, 3>(0, 0).inv(cv::DECOMP_LU, &invertible);
+    if (!invertible) {
+        return false;
+    }
+
+    // P_L=[A|a], P_R=[B|b]. The same projections are used by DLT.
+    // With H=B*A^-1 and the right epipole e=b-H*a, F=[e]x*H.
+    const cv::Matx33d transform = right.get_minor<3, 3>(0, 0) * leftInverse;
+    const auto epipole = right.col(3) - transform * left.col(3);
+    const double x = epipole(0), y = epipole(1), z = epipole(2);
+    fundamental = cv::Matx33d(0, -z, y, z, 0, -x, -y, x, 0) * transform;
+
+    double scale = 0.0;
+    for (double coefficient : fundamental.val) {
+        if (!std::isfinite(coefficient)) {
+            return false;
+        }
+        scale = std::max(scale, std::abs(coefficient));
+    }
+    if (scale == 0.0) {
+        return false;
+    }
+    for (double& coefficient : fundamental.val) {
+        coefficient /= scale;
+    }
+    return true;
+}
+
+std::vector<EpipolarLine> epipolarLines(const std::vector<cv::Point2d>& points,
+                                        const cv::Matx33d& transform)
+{
+    std::vector<EpipolarLine> lines;
+    lines.reserve(points.size());
+    for (const auto& point : points) {
+        const cv::Vec3d line = transform * cv::Vec3d(point.x, point.y, 1.0);
+        lines.push_back({line, line[0] * line[0] + line[1] * line[1]});
+    }
+    return lines;
+}
+
 bool isKnownType(EllipseMarkerType type)
 {
     return type == EllipseMarkerType::ClockwiseSingleEllipse
@@ -55,6 +106,11 @@ bool validateParameters(const MarkerMatchParameters& parameters, std::string* er
     if (!std::isfinite(parameters.reprojectionScalePixels)
         || parameters.reprojectionScalePixels <= 0.0) {
         *error = "reprojectionScalePixels must be finite and positive.";
+        return false;
+    }
+    if (!std::isfinite(parameters.maxEpipolarErrorPixels)
+        || parameters.maxEpipolarErrorPixels < 0.0) {
+        *error = "maxEpipolarErrorPixels must be finite and non-negative.";
         return false;
     }
     if (!std::isfinite(parameters.forbiddenCost)
@@ -195,37 +251,42 @@ template <typename SubstitutionCost>
 double orderedEditCost(const std::vector<double>& first,
                        const std::vector<double>& second,
                        double missingPenalty,
+                       std::vector<double>& row,
                        SubstitutionCost substitutionCost)
 {
     if (first.empty() && second.empty()) {
         return 0.0;
     }
 
-    std::vector<double> previous(second.size() + 1, 0.0);
-    std::vector<double> current(second.size() + 1, 0.0);
+    // 原地更新同一行，覆盖前保留上一行的对角值。
+    row.resize(second.size() + 1);
+    row[0] = 0.0;
     for (std::size_t j = 1; j <= second.size(); ++j) {
-        previous[j] = previous[j - 1] + missingPenalty;
+        row[j] = row[j - 1] + missingPenalty;
     }
 
     for (std::size_t i = 1; i <= first.size(); ++i) {
-        current[0] = previous[0] + missingPenalty;
+        double diagonal = row[0];
+        row[0] += missingPenalty;
         for (std::size_t j = 1; j <= second.size(); ++j) {
-            const double replace = previous[j - 1]
+            const double above = row[j];
+            const double replace = diagonal
                 + substitutionCost(first[i - 1], second[j - 1]);
-            const double remove = previous[j] + missingPenalty;
-            const double insert = current[j - 1] + missingPenalty;
-            current[j] = std::min({replace, remove, insert});
+            const double remove = above + missingPenalty;
+            const double insert = row[j - 1] + missingPenalty;
+            row[j] = std::min({replace, remove, insert});
+            diagonal = above;
         }
-        previous.swap(current);
     }
 
-    return previous.back()
+    return row.back()
         / static_cast<double>(std::max(first.size(), second.size()));
 }
 
 double normalizedDistanceCost(const PointDescriptor& first,
                               const PointDescriptor& second,
-                              double missingPenalty)
+                              double missingPenalty,
+                              std::vector<double>& editRow)
 {
     // 对数比值同时处理“1.2 对 1.0”和“1.0 对 1.2”，比直接相减更对称。
     // 比例差达到 2 倍时该邻居的差异饱和到 1。
@@ -233,24 +294,16 @@ double normalizedDistanceCost(const PointDescriptor& first,
         first.normalizedDistances,
         second.normalizedDistances,
         missingPenalty,
+        editRow,
         [](double a, double b) {
             return std::min(std::abs(std::log(a / b)) / std::log(2.0), 1.0);
         });
 }
 
-std::vector<double> rotated(const std::vector<double>& values, std::size_t shift)
-{
-    std::vector<double> result;
-    result.reserve(values.size());
-    for (std::size_t i = 0; i < values.size(); ++i) {
-        result.push_back(values[(i + shift) % values.size()]);
-    }
-    return result;
-}
-
 double neighborhoodAngleCost(const PointDescriptor& first,
                              const PointDescriptor& second,
-                             double missingPenalty)
+                             double missingPenalty,
+                             std::vector<double>& editRow)
 {
     if (first.cyclicAngleGaps.empty() && second.cyclicAngleGaps.empty()) {
         return 0.0;
@@ -262,24 +315,54 @@ double neighborhoodAngleCost(const PointDescriptor& first,
     // 循环间隔序列没有固定起点。枚举目标序列的循环位移，并同时允许反向，
     // 用最小编辑代价处理视角变化与邻居漏检。这里只比较夹角，不使用度数差。
     double best = std::numeric_limits<double>::infinity();
-    std::vector<double> forward = second.cyclicAngleGaps;
-    std::vector<double> backward = second.cyclicAngleGaps;
-    std::reverse(backward.begin(), backward.end());
-    for (const auto* orientation : {&forward, &backward}) {
-        for (std::size_t shift = 0; shift < orientation->size(); ++shift) {
-            const std::vector<double> candidate = rotated(*orientation, shift);
+    std::vector<double> candidate = second.cyclicAngleGaps;
+    for (int orientation = 0; orientation < 2; ++orientation) {
+        for (std::size_t shift = 0; shift < candidate.size(); ++shift) {
             const double cost = orderedEditCost(
                 first.cyclicAngleGaps,
                 candidate,
                 missingPenalty,
+                editRow,
                 [](double a, double b) {
                     // 0.125 圈即 45°；达到该差值时单项代价饱和。
                     return std::min(std::abs(a - b) / 0.125, 1.0);
                 });
             best = std::min(best, cost);
+            std::rotate(candidate.begin(), candidate.begin() + 1, candidate.end());
         }
+        // 枚举完所有起点后已回到原顺序，再翻转一次即可检查另一方向。
+        std::reverse(candidate.begin(), candidate.end());
     }
     return std::min(best, 1.0);
+}
+
+// 把真实候选与“不匹配”放进同一个分配问题，避免先强制匹配再删除。
+// 右上块只有源删除对角线，左下块只有目标插入对角线，右下块全为零。
+std::vector<std::vector<double>> buildAssignmentCost(
+    const std::vector<std::vector<MarkerPairCost>>& realCosts,
+    int sourceCount,
+    int targetCount,
+    const MarkerMatchParameters& parameters)
+{
+    const int extendedSize = sourceCount + targetCount;
+    std::vector<std::vector<double>> assignmentCost(
+        extendedSize,
+        std::vector<double>(extendedSize, parameters.forbiddenCost));
+
+    for (int i = 0; i < sourceCount; ++i) {
+        for (int j = 0; j < targetCount; ++j) {
+            assignmentCost[i][j] = realCosts[i][j].total;
+        }
+        assignmentCost[i][targetCount + i] = parameters.sourceUnmatchedCost;
+    }
+    for (int j = 0; j < targetCount; ++j) {
+        assignmentCost[sourceCount + j][j] = parameters.targetUnmatchedCost;
+        for (int sourceDummy = 0; sourceDummy < sourceCount; ++sourceDummy) {
+            assignmentCost[sourceCount + j][targetCount + sourceDummy] = 0.0;
+        }
+    }
+
+    return assignmentCost;
 }
 
 std::vector<int> hungarianAssignment(const std::vector<std::vector<double>>& cost)
@@ -400,7 +483,8 @@ MarkerMatchResult matchMarkerPoints(
         || !validatePoints(targetPoints, &result.message)) {
         return result;
     }
-    if (mode == MarkerMatchMode::SpatialStereo && stereoContext == nullptr) {
+    const bool isStereo = mode == MarkerMatchMode::SpatialStereo;
+    if (isStereo && stereoContext == nullptr) {
         result.message = "SpatialStereo matching requires calibration and projection matrices.";
         return result;
     }
@@ -418,7 +502,7 @@ MarkerMatchResult matchMarkerPoints(
 
     // 双目候选的几何比较和三角化都必须使用理想像素坐标。
     // 时间模式不依赖标定，保持同一相机的原始像素坐标即可。
-    if (mode == MarkerMatchMode::SpatialStereo) {
+    if (isStereo) {
         std::vector<cv::Point2d> undistortedSource;
         std::vector<cv::Point2d> undistortedTarget;
         if (!undistort_stereo_points(sourceGeometry,
@@ -432,6 +516,18 @@ MarkerMatchResult matchMarkerPoints(
         sourceGeometry.swap(undistortedSource);
         targetGeometry.swap(undistortedTarget);
     }
+
+    cv::Matx33d fundamental;
+    const bool useEpipolarGate = isStereo && parameters.maxEpipolarErrorPixels > 0.0
+        && !sourceGeometry.empty() && !targetGeometry.empty()
+        && stereoFundamentalMatrix(*stereoContext, fundamental);
+    std::vector<EpipolarLine> rightLines, leftLines;
+    if (useEpipolarGate) {
+        rightLines = epipolarLines(sourceGeometry, fundamental);
+        leftLines = epipolarLines(targetGeometry, fundamental.t());
+    }
+    const double epipolarLimitSquared =
+        parameters.maxEpipolarErrorPixels * parameters.maxEpipolarErrorPixels;
 
     const auto sourceGraph = buildSymmetricKnn(sourceGeometry, parameters.neighborCount);
     const auto targetGraph = buildSymmetricKnn(targetGeometry, parameters.neighborCount);
@@ -447,21 +543,40 @@ MarkerMatchResult matchMarkerPoints(
     std::vector<std::vector<bool>> validReconstruction(
         sourceCount, std::vector<bool>(targetCount, false));
 
+    std::vector<double> editRow;
     for (int sourceIndex = 0; sourceIndex < sourceCount; ++sourceIndex) {
         for (int targetIndex = 0; targetIndex < targetCount; ++targetIndex) {
+            if (useEpipolarGate) {
+                const auto& rightLine = rightLines[sourceIndex];
+                const auto& leftLine = leftLines[targetIndex];
+                const auto& point = targetGeometry[targetIndex];
+                const auto& line = rightLine.coefficients;
+                const double residual = line[0] * point.x + line[1] * point.y + line[2];
+                const double residualSquared = residual * residual;
+                const double normalSquared = rightLine.normalSquared + leftLine.normalSquared;
+                // Compare the squared Sampson distance without division or sqrt.
+                // Degenerate epilines leave the decision to the existing DLT checks.
+                if (normalSquared > 0.0 && std::isfinite(residualSquared)
+                    && residualSquared > epipolarLimitSquared * normalSquared) {
+                    realCosts[sourceIndex][targetIndex].total = parameters.forbiddenCost;
+                    continue;
+                }
+            }
             MarkerPairCost candidate;
-            candidate.type = parameters.typeCosts.cost(
-                sourcePoints[sourceIndex].type, targetPoints[targetIndex].type);
+            candidate.type = parameters.enableTypeCosts ? parameters.typeCosts.cost(
+                sourcePoints[sourceIndex].type, targetPoints[targetIndex].type) : 0.0;
             candidate.normalizedNeighborDistance = normalizedDistanceCost(
                 sourceDescriptors[sourceIndex],
                 targetDescriptors[targetIndex],
-                parameters.missingNeighborPenalty);
+                parameters.enableMissingNeighborPenalty ? parameters.missingNeighborPenalty : 0.0,
+                editRow);
             candidate.neighborhoodAngle = neighborhoodAngleCost(
                 sourceDescriptors[sourceIndex],
                 targetDescriptors[targetIndex],
-                parameters.missingNeighborPenalty);
+                parameters.enableMissingNeighborPenalty ? parameters.missingNeighborPenalty : 0.0,
+                editRow);
 
-            if (mode == MarkerMatchMode::SpatialStereo) {
+            if (isStereo) {
                 std::vector<DltReconstructionPoint> oneReconstruction;
                 std::string reconstructionError;
                 const std::vector<cv::Point2d> oneSource = {sourceGeometry[sourceIndex]};
@@ -488,11 +603,11 @@ MarkerMatchResult matchMarkerPoints(
             }
 
             candidate.total = candidate.type
-                + parameters.normalizedDistanceWeight
+                + (parameters.enableNormalizedDistance ? parameters.normalizedDistanceWeight : 0.0)
                     * candidate.normalizedNeighborDistance
-                + parameters.neighborhoodAngleWeight
+                + (parameters.enableNeighborhoodAngle ? parameters.neighborhoodAngleWeight : 0.0)
                     * candidate.neighborhoodAngle
-                + (mode == MarkerMatchMode::SpatialStereo
+                + (isStereo && parameters.enableReprojectionCost
                        ? parameters.reprojectionWeight * candidate.reprojection
                        : 0.0);
             realCosts[sourceIndex][targetIndex] = candidate;
@@ -510,22 +625,8 @@ MarkerMatchResult matchMarkerPoints(
         result.message = "Both marker sets are empty.";
         return result;
     }
-    std::vector<std::vector<double>> assignmentCost(
-        extendedSize,
-        std::vector<double>(extendedSize, parameters.forbiddenCost));
-
-    for (int i = 0; i < sourceCount; ++i) {
-        for (int j = 0; j < targetCount; ++j) {
-            assignmentCost[i][j] = realCosts[i][j].total;
-        }
-        assignmentCost[i][targetCount + i] = parameters.sourceUnmatchedCost;
-    }
-    for (int j = 0; j < targetCount; ++j) {
-        assignmentCost[sourceCount + j][j] = parameters.targetUnmatchedCost;
-        for (int sourceDummy = 0; sourceDummy < sourceCount; ++sourceDummy) {
-            assignmentCost[sourceCount + j][targetCount + sourceDummy] = 0.0;
-        }
-    }
+    const auto assignmentCost = buildAssignmentCost(
+        realCosts, sourceCount, targetCount, parameters);
 
     const std::vector<int> assignment = hungarianAssignment(assignmentCost);
     std::vector<bool> matchedTargets(targetCount, false);
@@ -538,8 +639,7 @@ MarkerMatchResult matchMarkerPoints(
             pair.sourceIndex = sourceIndex;
             pair.targetIndex = assignedColumn;
             pair.cost = realCosts[sourceIndex][assignedColumn];
-            if (mode == MarkerMatchMode::SpatialStereo
-                && validReconstruction[sourceIndex][assignedColumn]) {
+            if (isStereo && validReconstruction[sourceIndex][assignedColumn]) {
                 pair.hasReconstruction = true;
                 pair.reconstruction = reconstructions[sourceIndex][assignedColumn];
             }

@@ -100,18 +100,37 @@ std::pair<int, int> normalizeBounds(int left, int right)
 
 } // namespace
 
-bool validateOptimizationParameters(const OptimizationParameters& p)
+bool validateOptimizationParameters(const OptimizationParameters& parameters)
 {
-    if (!std::isfinite(p.ae.exposureMinUs) || !std::isfinite(p.ae.exposureMaxUs)
-        || !std::isfinite(p.ae.gamma) || p.ae.exposureMinUs <= 0
-        || p.ae.exposureMaxUs < p.ae.exposureMinUs || p.ae.gamma <= 0
-        || p.ae.irisOpen < 0 || p.ae.irisClosed > 656 || p.ae.irisClosed < p.ae.irisOpen
-        || p.shortAnchor < 0 || p.shortAnchor >= p.teleAnchor
-        || p.teleAnchor < 0 || p.teleAnchor >= 13
-        || p.roiPaddingPixels < 0 || p.roiPaddingPixels > 10000
-        || !std::isfinite(p.roiPaddingRatio) || p.roiPaddingRatio < 0 || p.roiPaddingRatio > 5 || p.fineWindow < 1
-        || p.freshFrames < 1 || p.frameTimeoutMs < 100) return false;
-    for (const auto& entry : p.af) if (entry.zoom < 3835 || entry.zoom > 7235 || entry.focus < 3007 || entry.focus > 9207) return false;
+    if (parameters.afSearchMethod != AfSearchMethod::Fibonacci
+        && parameters.afSearchMethod != AfSearchMethod::FullScan) {
+        return false;
+    }
+    // 先检查控制表，再检查搜索和取帧参数；这里不访问设备。
+    const auto& ae = parameters.ae;
+    if (!std::isfinite(ae.exposureMinUs) || !std::isfinite(ae.exposureMaxUs)
+        || !std::isfinite(ae.gamma) || ae.exposureMinUs <= 0
+        || ae.exposureMaxUs < ae.exposureMinUs || ae.gamma <= 0
+        || ae.irisOpen < 0 || ae.irisClosed > 656 || ae.irisClosed < ae.irisOpen) {
+        return false;
+    }
+    if (parameters.shortAnchor < 0 || parameters.shortAnchor >= parameters.teleAnchor
+        || parameters.teleAnchor < 0 || parameters.teleAnchor >= 13) {
+        return false;
+    }
+    if (parameters.roiPaddingPixels < 0 || parameters.roiPaddingPixels > 10000
+        || !std::isfinite(parameters.roiPaddingRatio)
+        || parameters.roiPaddingRatio < 0 || parameters.roiPaddingRatio > 5
+        || parameters.fineWindow < 1 || parameters.freshFrames < 1
+        || parameters.frameTimeoutMs < 100) {
+        return false;
+    }
+    for (const auto& entry : parameters.af) {
+        if (entry.zoom < 3835 || entry.zoom > 7235
+            || entry.focus < 3007 || entry.focus > 9207) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -124,7 +143,11 @@ IntegerSearchResult searchWithRoiRestart(bool fibonacci, int left, int right,
             return fibonacci ? fibonacciSearchMax(left, right, evaluator)
                              : goldenSectionSearchMax(left, right, evaluator);
         } catch (const ScoreDomainChanged&) {
-            if (didRestart) throw std::runtime_error("ROI score domain changed more than once");
+            if (didRestart) {
+                throw std::runtime_error("ROI score domain changed more than once");
+            }
+            // 新搜索实例同时丢弃评分缓存和已经淘汰的区间。
+            // 全图分数与 ROI 分数不能放进同一次区间比较。
             didRestart = true;
             restarted();
         }
@@ -381,6 +404,38 @@ IntegerSearchResult fibonacciSearchMax(
         cached.evaluate(position);
     }
     return cached.result();
+}
+
+IntegerSearchResult fullScanSearchMax(int left, int right, const IntegerEvaluator &evaluator)
+{
+    const auto bounds = normalizeBounds(left, right);
+    CachedEvaluator cached(evaluator);
+    for (int position = bounds.second;; --position) {
+        cached.evaluate(position);
+        if (position == bounds.first)
+            break;
+    }
+    return cached.result();
+}
+
+IntegerSearchResult searchAfWithRoiRestart(AfSearchMethod method, int left, int right,
+    const IntegerEvaluator &evaluator, const std::function<void()> &restarted)
+{
+    if (method == AfSearchMethod::Fibonacci)
+        return searchWithRoiRestart(true, left, right, evaluator, restarted);
+    if (method != AfSearchMethod::FullScan)
+        throw std::invalid_argument("invalid AF search method");
+    bool didRestart = false;
+    for (;;) {
+        try {
+            return fullScanSearchMax(left, right, evaluator);
+        } catch (const ScoreDomainChanged &) {
+            if (didRestart)
+                throw std::runtime_error("ROI score domain changed more than once");
+            didRestart = true;
+            restarted();
+        }
+    }
 }
 
 } // namespace autoimaging

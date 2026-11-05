@@ -47,6 +47,7 @@ target_link_libraries(ui
     PRIVATE
         Qt5::Widgets
         Qt5::Charts
+        Qt5::Concurrent
         workflow
         autoimaging
         camera

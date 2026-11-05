@@ -12,6 +12,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFrame>
+#include <QFutureWatcher>
 #include <QGroupBox>
 #include <QHash>
 #include <QHBoxLayout>
@@ -38,13 +39,23 @@
 #include <QtCharts/QLegend>
 #include <QtCharts/QLineSeries>
 #include <QtCharts/QValueAxis>
+#include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <exception>
 #include <limits>
+#include <optional>
+#include <utility>
 
 namespace {
+
+struct OfflineJobResult
+{
+    WorkflowResult result;
+    std::optional<OfflineWorkflow> workflow;
+};
 
 QColor markerColor(int markerOrder)
 {
@@ -188,11 +199,11 @@ OfflinePage::OfflinePage(QWidget *parent)
     dataDirectoryEdit_->setMinimumHeight(36);
     dataDirectoryEdit_->setPlaceholderText("请选择包含 L 和 R 子文件夹的数据目录");
 
-    auto *selectFolderButton = new QPushButton("选择...", content);
-    selectFolderButton->setMinimumHeight(36);
+    selectFolderButton_ = new QPushButton("选择...", content);
+    selectFolderButton_->setMinimumHeight(36);
     pathLayout->addWidget(pathLabel);
     pathLayout->addWidget(dataDirectoryEdit_, 1);
-    pathLayout->addWidget(selectFolderButton);
+    pathLayout->addWidget(selectFolderButton_);
     rootLayout->addLayout(pathLayout);
 
     // 标定参数行：三维重建需要相机标定参数，所以这里单独保存文件路径。
@@ -207,11 +218,11 @@ OfflinePage::OfflinePage(QWidget *parent)
     calibrationFileEdit_->setMinimumHeight(36);
     calibrationFileEdit_->setPlaceholderText("请选择相机标定参数文件");
 
-    auto *selectCalibrationButton = new QPushButton("选择...", content);
-    selectCalibrationButton->setMinimumHeight(36);
+    selectCalibrationButton_ = new QPushButton("选择...", content);
+    selectCalibrationButton_->setMinimumHeight(36);
     calibrationLayout->addWidget(calibrationLabel);
     calibrationLayout->addWidget(calibrationFileEdit_, 1);
-    calibrationLayout->addWidget(selectCalibrationButton);
+    calibrationLayout->addWidget(selectCalibrationButton_);
     rootLayout->addLayout(calibrationLayout);
 
     auto *contentLayout = new QSplitter(Qt::Horizontal, content);
@@ -230,7 +241,7 @@ OfflinePage::OfflinePage(QWidget *parent)
     controlLayout->addWidget(new QLabel("图片组", controlBox));
     controlLayout->addWidget(imagePairList_);
 
-    auto *loadImagesButton = new QPushButton("加载选中图片组", controlBox);
+    loadImagesButton_ = new QPushButton("加载选中图片组", controlBox);
     selectRoiButton_ = new QPushButton("手动选取ROI", controlBox);
     detectSingleButton_ = new QPushButton("检测单组图片", controlBox);
     detectAllButton_ = new QPushButton("检测全部图片", controlBox);
@@ -238,22 +249,25 @@ OfflinePage::OfflinePage(QWidget *parent)
     reconstructButton_ = new QPushButton("计算三维位移", controlBox);
     exportButton_ = new QPushButton("导出报告 CSV", controlBox);
 
-    for (QPushButton *button : {loadImagesButton, selectRoiButton_, detectSingleButton_, detectAllButton_, reconstructButton_, exportButton_}) {
+    for (QPushButton *button : {loadImagesButton_, selectRoiButton_, detectSingleButton_, detectAllButton_, reconstructButton_, exportButton_}) {
         button->setMinimumHeight(38);
     }
 
-    controlLayout->addWidget(loadImagesButton);
+    controlLayout->addWidget(loadImagesButton_);
     controlLayout->addWidget(selectRoiButton_);
     controlLayout->addWidget(detectSingleButton_);
     controlLayout->addWidget(detectAllButton_);
     controlLayout->addWidget(reconstructButton_);
     controlLayout->addWidget(exportButton_);
+    jobStatusLabel_ = new QLabel(controlBox);
+    jobStatusLabel_->setWordWrap(true);
+    controlLayout->addWidget(jobStatusLabel_);
     controlLayout->addStretch();
 
     auto *hint = new QLabel(
         "建议流程：选择数据目录和标定参数 -> 加载图片组 -> 选取 ROI -> "
         "检测图片（先左右空间匹配，再跨帧继承编号）-> 计算相对首见位置的位移 -> "
-        "计算 PCA 振幅 -> 导出报告 CSV。",
+        "选择 PCA 振幅或位移分析 -> 导出报告 CSV。",
         controlBox);
     hint->setWordWrap(true);
     hint->setStyleSheet("color: #52606d; line-height: 1.5;");
@@ -375,6 +389,35 @@ OfflinePage::OfflinePage(QWidget *parent)
     vibrationLayout->addWidget(vibrationTable_);
     reports->addTab(vibrationBox, QStringLiteral("PCA 振幅"));
 
+    auto *analysisBox = new QGroupBox(QStringLiteral("帧间位移与整体线性度"), content);
+    auto *analysisLayout = new QVBoxLayout(analysisBox);
+    auto *analysisToolbar = new QHBoxLayout;
+    displacementAnalysisButton_ = new QPushButton(QStringLiteral("计算位移分析"), analysisBox);
+    displacementAnalysisButton_->setMinimumHeight(38);
+    displacementAnalysisSummary_ = new QLabel(analysisBox);
+    displacementAnalysisSummary_->setWordWrap(true);
+    analysisToolbar->addWidget(displacementAnalysisButton_);
+    analysisToolbar->addWidget(displacementAnalysisSummary_, 1);
+    analysisLayout->addLayout(analysisToolbar);
+    auto *analysisHint = new QLabel(QStringLiteral(
+        "帧间位移：同一编号相邻输入帧的差值，缺帧不跨越。整体空间线性度："
+        "各轨迹去均值后，共享直线方向的方差占比，越接近 100% 越接近同向直线运动；"
+        "不表示随时间匀速。正交偏差 RMS 越小越贴近直线。静止轨迹线性度未定义。"), analysisBox);
+    analysisHint->setWordWrap(true);
+    analysisLayout->addWidget(analysisHint);
+    frameDisplacementTable_ = new QTableWidget(0, 7, analysisBox);
+    frameDisplacementTable_->setHorizontalHeaderLabels({
+        QStringLiteral("标志点"), QStringLiteral("起始帧"), QStringLiteral("结束帧"),
+        QStringLiteral("ΔX (mm)"), QStringLiteral("ΔY (mm)"), QStringLiteral("ΔZ (mm)"),
+        QStringLiteral("位移量 (mm)")});
+    frameDisplacementTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+    frameDisplacementTable_->horizontalHeader()->setStretchLastSection(true);
+    frameDisplacementTable_->verticalHeader()->setVisible(false);
+    frameDisplacementTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    frameDisplacementTable_->setMinimumHeight(100);
+    analysisLayout->addWidget(frameDisplacementTable_);
+    reports->addTab(analysisBox, QStringLiteral("位移分析"));
+
     logBox_ = new QTextEdit(content);
     logBox_->setReadOnly(true);
     logBox_->setMinimumHeight(150);
@@ -386,13 +429,22 @@ OfflinePage::OfflinePage(QWidget *parent)
     workflow_.setAlgorithmSettings(parameters_->settings());
     connect(parameters_, &AlgorithmParameterPanel::settingsApplied, this, [this] {
         const auto result = workflow_.setAlgorithmSettings(parameters_->settings());
-        summaryLabel_->setText(result.message); appendLog(result.message);
-        refreshResultTable(); refreshDisplacementCharts(); refreshVibrationReport(); updateActionState();
+        if (jobRunning_ && result.ok) {
+            // 其他页面仍可同步参数，旧参数计算出的结果不能覆盖新状态。
+            jobOutdated_ = true;
+        }
+        if (!jobRunning_) {
+            summaryLabel_->setText(result.message);
+        }
+        appendLog(result.message);
+        refreshResultTable();
+        refreshVibrationReport();
+        updateActionState();
     });
 
-    connect(selectFolderButton, &QPushButton::clicked, this, &OfflinePage::chooseDataDirectory);
-    connect(selectCalibrationButton, &QPushButton::clicked, this, &OfflinePage::chooseCalibrationFile);
-    connect(loadImagesButton, &QPushButton::clicked, this, [this]() {
+    connect(selectFolderButton_, &QPushButton::clicked, this, &OfflinePage::chooseDataDirectory);
+    connect(selectCalibrationButton_, &QPushButton::clicked, this, &OfflinePage::chooseCalibrationFile);
+    connect(loadImagesButton_, &QPushButton::clicked, this, [this]() {
         showImagePair(imagePairList_->currentRow());
     });
     connect(imagePairList_, &QListWidget::currentRowChanged, this, &OfflinePage::showImagePair);
@@ -411,6 +463,7 @@ OfflinePage::OfflinePage(QWidget *parent)
     connect(detectAllButton_, &QPushButton::clicked, this, &OfflinePage::detectAllPairs);
     connect(reconstructButton_, &QPushButton::clicked, this, &OfflinePage::reconstructDisplacement);
     connect(amplitudeButton_, &QPushButton::clicked, this, &OfflinePage::calculatePcaAmplitude);
+    connect(displacementAnalysisButton_, &QPushButton::clicked, this, &OfflinePage::calculateDisplacementAnalysis);
     connect(exportButton_, &QPushButton::clicked, this, &OfflinePage::exportCsv);
 
     appendLog("离线测量页面已就绪。");
@@ -596,6 +649,10 @@ void OfflinePage::toggleImageSide()
 
 void OfflinePage::handleRoiSelected(const QRect &roi)
 {
+    if (jobRunning_) {
+        return;
+    }
+
     // RoiImageView 发来的 roi 已经是“原始图片坐标”，可以直接交给工作流。
     // 当前显示左图，就把它当成左图 ROI；当前显示右图，就把它当成右图 ROI。
     const WorkflowResult result = showingLeftImage_
@@ -616,56 +673,126 @@ void OfflinePage::handleRoiSelected(const QRect &roi)
 
 void OfflinePage::detectCurrentPair()
 {
-    const WorkflowResult result = workflow_.detectCurrentPair();
-    summaryLabel_->setText("状态：" + result.message);
-    appendLog(result.message);
-    refreshResultTable();
-    refreshVibrationReport();
-    updateActionState();
-
-    if (!result.ok) {
-        QMessageBox::warning(this, "检测失败", result.message);
-    }
+    runWorkflowJob("检测单组图片", &OfflineWorkflow::detectCurrentPair);
 }
 
 void OfflinePage::detectAllPairs()
 {
-    const WorkflowResult result = workflow_.detectAllPairs();
-    summaryLabel_->setText("状态：" + result.message);
-    appendLog(result.message);
-    refreshResultTable();
-    refreshVibrationReport();
-    updateActionState();
-
-    if (!result.ok) {
-        QMessageBox::warning(this, "批量检测失败", result.message);
-    }
+    runWorkflowJob("批量检测", &OfflineWorkflow::detectAllPairs);
 }
 
 void OfflinePage::reconstructDisplacement()
 {
-    const WorkflowResult result = workflow_.reconstructDisplacement();
-    summaryLabel_->setText("状态：" + result.message);
-    appendLog(result.message);
-    refreshResultTable();
-    refreshVibrationReport();
-    updateActionState();
-
-    if (!result.ok) {
-        QMessageBox::warning(this, "计算失败", result.message);
-    }
+    runWorkflowJob("计算三维位移", &OfflineWorkflow::reconstructDisplacement);
 }
 
 void OfflinePage::calculatePcaAmplitude()
 {
-    const WorkflowResult result = workflow_.calculatePcaAmplitude();
-    summaryLabel_->setText("状态：" + result.message);
-    appendLog(result.message);
-    refreshVibrationReport();
+    runWorkflowJob("计算 PCA 振幅", &OfflineWorkflow::calculatePcaAmplitude, JobReport::Pca);
+}
+
+void OfflinePage::calculateDisplacementAnalysis()
+{
+    runWorkflowJob("计算位移分析", &OfflineWorkflow::calculateDisplacementAnalysis, JobReport::Analysis);
+}
+
+void OfflinePage::runWorkflowJob(const QString& action,
+                                 std::function<WorkflowResult(OfflineWorkflow&)> task,
+                                 JobReport report)
+{
+    if (jobRunning_) {
+        return;
+    }
+    jobRunning_ = true;
+    jobOutdated_ = false;
+    const QString runningMessage = QString("正在%1…").arg(action);
+    jobStatusLabel_->setText(runningMessage);
+    summaryLabel_->setText("状态：" + runningMessage);
     updateActionState();
 
-    if (!result.ok) {
-        QMessageBox::warning(this, "振幅计算失败", result.message);
+    auto* watcher = new QFutureWatcher<OfflineJobResult>(this);
+    connect(watcher, &QFutureWatcher<OfflineJobResult>::finished, this, [this, watcher, action, report] {
+        auto completed = watcher->result();
+        watcher->deleteLater();
+        jobRunning_ = false;
+
+        if (jobOutdated_ && report != JobReport::Export) {
+            const QString message = "算法参数已更新，请使用新参数重新检测。";
+            summaryLabel_->setText("状态：" + message);
+            appendLog(message);
+            updateActionState();
+            return;
+        }
+
+        if (completed.workflow && report != JobReport::Export) {
+            workflow_ = std::move(*completed.workflow);
+        }
+        const auto& result = completed.result;
+        summaryLabel_->setText("状态：" + result.message);
+        appendLog(result.message);
+        if (report == JobReport::Measurement) {
+            refreshResultTable();
+        }
+        if (report == JobReport::Measurement || report == JobReport::Pca) {
+            refreshVibrationReport();
+        } else if (report == JobReport::Analysis) {
+            refreshDisplacementAnalysis();
+            if (!result.ok) {
+                displacementAnalysisSummary_->setText(result.message);
+            }
+        }
+        updateActionState();
+        if (!result.ok && isVisible()) {
+            QMessageBox::warning(this, action + "失败", result.message);
+        }
+    });
+    // 后台任务只持有工作流快照，窗口销毁时也不会访问界面对象。
+    watcher->setFuture(QtConcurrent::run([workflow = workflow_, task = std::move(task)]() mutable {
+        try {
+            auto result = task(workflow);
+            return OfflineJobResult{std::move(result), std::move(workflow)};
+        } catch (const std::exception& error) {
+            return OfflineJobResult{{false, "后台任务异常：" + QString::fromLocal8Bit(error.what())}, {}};
+        } catch (...) {
+            return OfflineJobResult{{false, "后台任务发生未知异常。"}, {}};
+        }
+    }));
+}
+
+void OfflinePage::refreshDisplacementAnalysis()
+{
+    frameDisplacementTable_->setRowCount(0);
+    if (!workflow_.hasDisplacementAnalysisResult()) {
+        displacementAnalysisSummary_->setText(workflow_.hasDisplacementResults()
+            ? QStringLiteral("位移已就绪，点击“计算位移分析”。")
+            : QStringLiteral("请先计算三维位移。"));
+        return;
+    }
+    const auto result = workflow_.displacementAnalysisResult();
+    const QString linearity = result.hasLinearity
+        ? QStringLiteral("%1%；正交偏差 RMS %2 mm")
+              .arg(result.linearity * 100.0, 0, 'f', 2)
+              .arg(result.orthogonalRms, 0, 'f', 6)
+        : QStringLiteral("未定义（静止轨迹）");
+    displacementAnalysisSummary_->setText(QStringLiteral(
+        "%1 个测点，%2 条轨迹观测，%3 个相邻帧位移；平均 %4 mm，最大 %5 mm；"
+        "整体空间线性度 %6；跳过 %7 处缺帧间隔。")
+        .arg(result.markerCount).arg(result.observationCount).arg(result.steps.size())
+        .arg(result.meanStep, 0, 'f', 6).arg(result.maximumStep, 0, 'f', 6)
+        .arg(linearity).arg(result.skippedGapCount));
+    frameDisplacementTable_->setRowCount(result.steps.size());
+    int row = 0;
+    for (const auto& step : result.steps) {
+        const QStringList values = {QString::number(step.id), QString::number(step.fromFrame + 1),
+            QString::number(step.toFrame + 1), QString::number(step.x, 'f', 6),
+            QString::number(step.y, 'f', 6), QString::number(step.z, 'f', 6),
+            QString::number(step.magnitude, 'f', 6)};
+        for (int column = 0; column < values.size(); ++column) {
+            auto *item = new QTableWidgetItem(values[column]);
+            item->setTextAlignment(Qt::AlignCenter);
+            frameDisplacementTable_->setItem(row, column, item);
+        }
+        ++row;
     }
 }
 
@@ -680,13 +807,9 @@ void OfflinePage::exportCsv()
         return;
     }
 
-    const WorkflowResult result = workflow_.exportCsv(filePath);
-    summaryLabel_->setText("状态：" + result.message);
-    appendLog(result.message);
-
-    if (!result.ok) {
-        QMessageBox::warning(this, "导出失败", result.message);
-    }
+    runWorkflowJob("导出 CSV", [filePath](const OfflineWorkflow& workflow) {
+        return workflow.exportCsv(filePath);
+    }, JobReport::Export);
 }
 
 void OfflinePage::updateCurrentImagePreview()
@@ -719,15 +842,24 @@ void OfflinePage::updateActionState()
     // 按钮启用状态就是工作流状态的可视化：
     // 空间匹配本身就需要重投影误差，所以检测阶段也必须已经有标定参数。
     const bool hasPair = currentPairRow_ >= 0 && workflow_.hasCurrentPair();
+    const bool idle = !jobRunning_;
+    jobStatusLabel_->setVisible(!idle);
+    selectFolderButton_->setEnabled(idle);
+    selectCalibrationButton_->setEnabled(idle);
+    loadImagesButton_->setEnabled(idle && hasPair);
+    imagePairList_->setEnabled(idle);
+    parameters_->setEnabled(idle);
+    currentImageView_->setSelectionEnabled(idle && hasPair);
     switchImageButton_->setEnabled(hasPair);
-    selectRoiButton_->setEnabled(hasPair);
+    selectRoiButton_->setEnabled(idle && hasPair);
     detectSingleButton_->setEnabled(
-        hasPair && workflow_.hasRoi() && workflow_.hasCalibrationFile());
+        idle && hasPair && workflow_.hasRoi() && workflow_.hasCalibrationFile());
     detectAllButton_->setEnabled(
-        workflow_.hasPairs() && workflow_.hasRoi() && workflow_.hasCalibrationFile());
-    reconstructButton_->setEnabled(workflow_.hasDetections());
-    amplitudeButton_->setEnabled(workflow_.hasDisplacementResults());
-    exportButton_->setEnabled(workflow_.hasDisplacementResults());
+        idle && workflow_.hasPairs() && workflow_.hasRoi() && workflow_.hasCalibrationFile());
+    reconstructButton_->setEnabled(idle && workflow_.hasDetections());
+    amplitudeButton_->setEnabled(idle && workflow_.hasDisplacementResults());
+    displacementAnalysisButton_->setEnabled(idle && workflow_.hasDisplacementResults());
+    exportButton_->setEnabled(idle && workflow_.hasDisplacementResults());
 }
 
 void OfflinePage::refreshResultTable()
@@ -809,6 +941,7 @@ void OfflinePage::refreshDisplacementCharts()
 
 void OfflinePage::refreshVibrationReport()
 {
+    refreshDisplacementAnalysis();
     vibrationTable_->setRowCount(0);
     if (!workflow_.hasPcaAmplitudeResult()) {
         vibrationSummaryLabel_->setText(

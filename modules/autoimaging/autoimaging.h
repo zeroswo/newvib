@@ -57,10 +57,13 @@ std::vector<AeEntry> generateAeTable(
 
 const std::array<AfEntry, 13> &defaultAfTable();
 
+enum class AfSearchMethod { Fibonacci, FullScan };
+
 // One immutable snapshot is passed to an optimization worker.
 struct OptimizationParameters {
     AeTableParameters ae;
     std::array<AfEntry, 13> af = defaultAfTable();
+    AfSearchMethod afSearchMethod = AfSearchMethod::Fibonacci;
     int shortAnchor = 3;
     int teleAnchor = 9;
     bool autoRoi = true;
@@ -99,6 +102,12 @@ IntegerSearchResult fibonacciSearchMax(
     int left,
     int right,
     const IntegerEvaluator &evaluator);
+
+// Descending scan starts near the tele AE anchor. Ties select the lower index.
+IntegerSearchResult fullScanSearchMax(int left, int right,
+    const IntegerEvaluator &evaluator);
+IntegerSearchResult searchAfWithRoiRestart(AfSearchMethod method, int left, int right,
+    const IntegerEvaluator &evaluator, const std::function<void()> &restarted);
 
 } // namespace autoimaging
 

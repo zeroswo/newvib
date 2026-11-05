@@ -6,6 +6,8 @@
 #include <QStringList>
 #include <QWidget>
 
+#include <functional>
+
 class AlgorithmParameterPanel;
 class QLabel;
 class QLineEdit;
@@ -31,6 +33,11 @@ protected:
     void resizeEvent(QResizeEvent *event) override;
 
 private:
+    enum class JobReport { Measurement, Pca, Analysis, Export };
+
+    void runWorkflowJob(const QString& action,
+                        std::function<WorkflowResult(OfflineWorkflow&)> task,
+                        JobReport report = JobReport::Measurement);
     void chooseDataDirectory();
     void chooseCalibrationFile();
     void scanImagePairs(const QString &rootPath);
@@ -41,6 +48,8 @@ private:
     void detectAllPairs();
     void reconstructDisplacement();
     void calculatePcaAmplitude();
+    void calculateDisplacementAnalysis();
+    void refreshDisplacementAnalysis();
     void exportCsv();
     void updateCurrentImagePreview();
     void updateActionState();
@@ -56,13 +65,20 @@ private:
     QListWidget *imagePairList_ = nullptr;
     RoiImageView *currentImageView_ = nullptr;
     QLabel *imageSideLabel_ = nullptr;
+    QPushButton *selectFolderButton_ = nullptr;
+    QPushButton *selectCalibrationButton_ = nullptr;
+    QPushButton *loadImagesButton_ = nullptr;
     QPushButton *switchImageButton_ = nullptr;
     QPushButton *selectRoiButton_ = nullptr;
     QPushButton *detectSingleButton_ = nullptr;
     QPushButton *detectAllButton_ = nullptr;
     QPushButton *reconstructButton_ = nullptr;
     QPushButton *amplitudeButton_ = nullptr;
+    QPushButton *displacementAnalysisButton_ = nullptr;
+    QLabel *displacementAnalysisSummary_ = nullptr;
+    QTableWidget *frameDisplacementTable_ = nullptr;
     QPushButton *exportButton_ = nullptr;
+    QLabel *jobStatusLabel_ = nullptr;
     QLabel *summaryLabel_ = nullptr;
     QTableWidget *resultTable_ = nullptr;
     QtCharts::QChartView *xDisplacementChartView_ = nullptr;
@@ -76,6 +92,8 @@ private:
     QStringList rightImagePaths_;
     int currentPairRow_ = -1;
     bool showingLeftImage_ = true;
+    bool jobRunning_ = false;
+    bool jobOutdated_ = false;
     OfflineWorkflow workflow_;
 };
 

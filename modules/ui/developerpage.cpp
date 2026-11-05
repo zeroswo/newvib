@@ -1347,8 +1347,7 @@ void DeveloperPage::runMarkerMatching()
         stereoContextPointer = &stereoContext;
     }
 
-    // matchMarkerPoints 内部只执行一次 Hungarian。空间模式会对全部候选
-    // 三角化并加入重投影项；时间模式不会读取标定参数或运动信息。
+    // 空间模式先按标定筛点，再对保留候选三角化。两个模式都只执行一次 Hungarian。
     const MarkerMatchResult result = matchMarkerPoints(
         toMatchPoints(sourceMarkers),
         toMatchPoints(targetMarkers),
