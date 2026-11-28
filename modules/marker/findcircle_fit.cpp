@@ -3,7 +3,7 @@
 // 本文件负责已知方向轮廓的几何验收和公开 marker 输出。
 // 完整流程：
 //   1. 防御性拒绝 UNKNOWN；
-//   2. 以点集算术重心为极点，检查累计极角方向；
+//   2. 可按配置用重心极角复核方向；
 //   3. 最小二乘初拟合，按自适应MAD门限迭代内点重拟合，最终验收尺寸和形状；
 //   4. 在相反方向候选中寻找合法内外圈并做互斥同心配对；
 //   5. 输出三种 marker 类型，同时携带支撑轮廓最终闭合状态。
@@ -13,7 +13,6 @@
 #include <climits>
 #include <cmath>
 #include <cstdio>
-#include <limits>
 #include <utility>
 #include <vector>
 
@@ -37,41 +36,9 @@ constexpr double kMadToGaussianSigmaScale = 1.4826;
 // Five independent coefficients require at least five supporting points.
 constexpr int kMinimumEllipseSolvePoints = 5;
 
-// ---- H. 内部数值容差 -------------------------------------------------------
-// 这些值用于避免除零、退化向量和近零面积导致的数值不稳定，不是业务目标
-// 尺寸或质量阈值。通常不应随样图标定而修改。
-struct NumericalToleranceConfig {
-    // 向量长度、叉积分母和切线协方差的近零判定。
-    double genericZeroEpsilon;
-
-    // 两轮廓点视为同一点的最大距离，单位为像素。
-    double coincidentPointDistancePixels;
-
-    // 双倍有向面积的绝对死区下限，单位约为 px^2。
-    double signedAreaAbsoluteEpsilon;
-
-    // 双倍有向面积相对包围盒面积的死区比例。
-    double signedAreaRelativeEpsilon;
-
-    // Sampson 残差梯度平方和中的防除零项。
-    double residualGradientSquaredEpsilon;
-};
-
-constexpr NumericalToleranceConfig kNumericalTolerance = {
-    1e-12,  // genericZeroEpsilon
-    1e-6,   // coincidentPointDistancePixels
-    1e-6,   // signedAreaAbsoluteEpsilon
-    1e-6,   // signedAreaRelativeEpsilon
-    1e-12   // residualGradientSquaredEpsilon
-};
-static_assert(
-    kNumericalTolerance.genericZeroEpsilon > 0.0 &&
-        kNumericalTolerance.coincidentPointDistancePixels >= 0.0 &&
-        kNumericalTolerance.signedAreaAbsoluteEpsilon >= 0.0 &&
-        kNumericalTolerance.signedAreaRelativeEpsilon >= 0.0 &&
-        kNumericalTolerance.residualGradientSquaredEpsilon > 0.0,
-    "Numerical tolerances must be non-negative.");
-
+constexpr double kPolarZeroEpsilon = 1e-12;
+constexpr double kCoincidentPointDistancePixels = 1e-6;
+constexpr double kResidualGradientSquaredEpsilon = 1e-12;
 
 const char* arcDirectionNameForLog(ArcDirection direction)
 {
@@ -86,15 +53,11 @@ const char* arcDirectionNameForLog(ArcDirection direction)
 }
 
 struct PolarDirectionStats {
-    int originalPointCount = 0;
-    int uniquePointCount = 0;
     int evaluatedSpanCount = 0;
     cv::Point2d arithmeticCentroid;
     double accumulatedPolarAngleRadians = 0.0;
     ArcDirection measuredDirection = ArcDirection::Unknown;
     bool geometryValid = false;
-    bool directionConsistent = false;
-    bool finiteResult = false;
     bool passes = false;
 };
 
@@ -106,7 +69,7 @@ double vectorNorm(const cv::Point2d& value)
 bool pointsCoincide(const cv::Point2d& first, const cv::Point2d& second)
 {
     return vectorNorm(first - second) <=
-           kNumericalTolerance.coincidentPointDistancePixels;
+           kCoincidentPointDistancePixels;
 }
 
 PolarDirectionStats calculatePolarDirectionStats(
@@ -118,14 +81,13 @@ PolarDirectionStats calculatePolarDirectionStats(
     ArcDirection expectedDirection)
 {
     PolarDirectionStats stats;
-    stats.originalPointCount = std::max(0, end - begin);
     if (xpos == nullptr || ypos == nullptr || begin < 0 || end <= begin) {
         return stats;
     }
 
     // 连续重复点不提供切线信息；闭环末尾若再次保存首点，也只保留一个。
     std::vector<cv::Point2d> points;
-    points.reserve(stats.originalPointCount);
+    points.reserve(end - begin);
     for (int pointIndex = begin; pointIndex < end; ++pointIndex) {
         const cv::Point2d point(xpos[pointIndex], ypos[pointIndex]);
         if (!std::isfinite(point.x) || !std::isfinite(point.y)) {
@@ -139,8 +101,8 @@ PolarDirectionStats calculatePolarDirectionStats(
         pointsCoincide(points.front(), points.back())) {
         points.pop_back();
     }
-    stats.uniquePointCount = static_cast<int>(points.size());
-    if (stats.uniquePointCount < 3 || stats.originalPointCount <= 0) {
+    const int uniquePointCount = static_cast<int>(points.size());
+    if (uniquePointCount < 3) {
         return stats;
     }
 
@@ -160,7 +122,7 @@ PolarDirectionStats calculatePolarDirectionStats(
         const cv::Point2d radial = point - centroid;
         const double radius = vectorNorm(radial);
         if (!std::isfinite(radius) ||
-            radius <= kNumericalTolerance.genericZeroEpsilon) {
+            radius <= kPolarZeroEpsilon) {
             return stats;
         }
         const double angle = std::atan2(radial.y, radial.x);
@@ -171,11 +133,11 @@ PolarDirectionStats calculatePolarDirectionStats(
     }
 
     const int spanCount = closed
-                              ? stats.uniquePointCount
-                              : stats.uniquePointCount - 1;
+                              ? uniquePointCount
+                              : uniquePointCount - 1;
     stats.geometryValid = spanCount > 0;
     for (int spanIndex = 0; spanIndex < spanCount; ++spanIndex) {
-        const int nextIndex = (spanIndex + 1) % stats.uniquePointCount;
+        const int nextIndex = (spanIndex + 1) % uniquePointCount;
         const double rawDifference =
             polarAngles[nextIndex] - polarAngles[spanIndex];
         const double span = std::atan2(std::sin(rawDifference),
@@ -189,25 +151,19 @@ PolarDirectionStats calculatePolarDirectionStats(
     }
 
     if (stats.accumulatedPolarAngleRadians >
-        kNumericalTolerance.genericZeroEpsilon) {
+        kPolarZeroEpsilon) {
         stats.measuredDirection = ArcDirection::Clockwise;
     } else if (stats.accumulatedPolarAngleRadians <
-               -kNumericalTolerance.genericZeroEpsilon) {
+               -kPolarZeroEpsilon) {
         stats.measuredDirection = ArcDirection::CounterClockwise;
     }
-    stats.directionConsistent =
-        expectedDirection == ArcDirection::Unknown ||
-        stats.measuredDirection == expectedDirection;
-    stats.finiteResult = std::isfinite(stats.accumulatedPolarAngleRadians);
-    stats.passes =
-        stats.geometryValid && stats.finiteResult &&
-        stats.directionConsistent;
+    stats.passes = std::isfinite(stats.accumulatedPolarAngleRadians) &&
+                   stats.measuredDirection == expectedDirection;
     return stats;
 }
 
 struct EllipseCandidate {
     int contourIndex;
-    int numPoints;
     // direction retains the arc classifier result used by concentric pairing.
     // singleMarkerType is the final public type after polar-direction verification.
     ArcDirection direction;
@@ -219,8 +175,9 @@ struct EllipseCandidate {
     double majorAxis;
     double minorAxis;
     double medianResidual;
-    double p90Residual;
-    double inlierRatio;
+    // q(x,y) = x² + Axy + By² + Cx + Dy + E in fit-local coordinates.
+    double meanX, meanY;
+    Eigen::Matrix<double, 5, 1> coefficients;
     std::vector<int> supportPointIndices;
 };
 
@@ -230,6 +187,21 @@ struct CandidatePair {
     double matchingCost;
 };
 
+bool containsInnerSupport(const EllipseCandidate& outer, const EllipseCandidate& inner,
+                          const double* xpos, const double* ypos)
+{
+    const auto& q = outer.coefficients;
+    if (inner.majorAxis >= outer.majorAxis || inner.minorAxis >= outer.minorAxis ||
+        q[0] * q[0] >= 4.0 * q[1]) return false;
+    // The x² coefficient is fixed to +1, so the interior has q < 0.
+    for (const int i : inner.supportPointIndices) {
+        const double x = xpos[i] - outer.meanX, y = ypos[i] - outer.meanY;
+        const double value = x * x + q[0] * x * y + q[1] * y * y + q[2] * x + q[3] * y + q[4];
+        if (!(value < 0.0)) return false;
+    }
+    return true;
+}
+
 struct MarkerResult {
     Point2D point;
     std::vector<int> candidateIndices;
@@ -238,12 +210,12 @@ struct MarkerResult {
 
 double candidateCenterWeight(const EllipseCandidate& candidate, const FindCircleParameters& parameters)
 {
-    if (!parameters.enableResidualWeighting) return static_cast<double>(candidate.numPoints);
+    if (!parameters.enableResidualWeighting) return static_cast<double>(candidate.supportPointIndices.size());
     // 点越多、典型残差越小，拟合中心的权重越高。
     // 残差设置下限，避免接近零的数值残差产生不受控的大权重。
     const double residual = std::max(candidate.medianResidual,
                                      parameters.residualWeightFloor);
-    return static_cast<double>(candidate.numPoints) / residual;
+    return static_cast<double>(candidate.supportPointIndices.size()) / residual;
 }
 
 // 从已经按升序排列的数组中计算指定分位数。
@@ -328,6 +300,7 @@ struct EllipseResidualStats {
     std::vector<double> values;
     double median = 0.0;
     double p90 = 0.0;
+    double maximum = 0.0;
     double threshold = 0.0;
 };
 
@@ -344,7 +317,7 @@ bool estimateEllipseResiduals(const double* xpos, const double* ypos,
         const double gx = 2.0 * x + q[0] * y + q[2];
         const double gy = q[0] * x + 2.0 * q[1] * y + q[3];
         const double residual = std::abs(value) / std::sqrt(
-            gx * gx + gy * gy + kNumericalTolerance.residualGradientSquaredEpsilon);
+            gx * gx + gy * gy + kResidualGradientSquaredEpsilon);
         if (!std::isfinite(residual)) return false;
         stats.values.push_back(residual);
     }
@@ -352,6 +325,13 @@ bool estimateEllipseResiduals(const double* xpos, const double* ypos,
     std::sort(sorted.begin(), sorted.end());
     stats.median = percentileFromSorted(sorted, kMedianPercentile);
     stats.p90 = percentileFromSorted(sorted, kP90Percentile); // diagnostics only
+    stats.maximum = sorted.back();
+    // Every possible adaptive threshold admits these points. The initial fit
+    // is already the inlier fit; its median still determines fusion weight.
+    if (stats.maximum <= parameters.residualThresholdFloor) {
+        stats.threshold = parameters.residualThresholdFloor;
+        return true;
+    }
     for (double& residual : sorted) residual = std::abs(residual - stats.median);
     std::sort(sorted.begin(), sorted.end());
     const double mad = percentileFromSorted(sorted, kMedianPercentile);
@@ -387,15 +367,15 @@ bool refitEllipseInliers(const double* xpos, const double* ypos, int begin, int 
     }
     for (int round = 0; round < parameters.maxEllipseRefitIterations; ++round) {
         ++result.selectionRounds;
+        if (result.residuals.maximum <= result.residuals.threshold) {
+            result.stopReason = "INLIERS_STABLE";
+            break;
+        }
         std::vector<int> inliers;
         inliers.reserve(result.support.size());
         for (size_t i = 0; i < result.support.size(); ++i)
             if (result.residuals.values[i] <= result.residuals.threshold)
                 inliers.push_back(result.support[i]);
-        if (inliers == result.support) {
-            result.stopReason = "INLIERS_STABLE";
-            break;
-        }
         if (inliers.size() < kMinimumEllipseSolvePoints) {
             result.stopReason = "INSUFFICIENT_INLIERS_KEEP_LAST";
             break;
@@ -617,64 +597,30 @@ int fitellipseImpl(double* xpos,
         }
         const bool closed =
             curve_closed != nullptr && curve_closed[i];
-        const PolarDirectionStats polarDirection =
-            calculatePolarDirectionStats(
-                xpos, ypos, curve_limits[i], curve_limits[i + 1],
-                closed, expectedDirection);
-        if (parameters.enablePolarDirectionFilter && !polarDirection.passes) {
-            ++polarDirectionRejectedContours;
-            const char* reason =
-                !polarDirection.geometryValid
-                    ? "POLAR_DIRECTION_DEGENERATE"
-                    : "POLAR_DIRECTION_MISMATCH";
-            detailLog << "[fitellipse] frame=" << frame_id
-                      << " contour=" << i
-                      << " points=" << numPoints
-                      << " topology=" << (closed ? "CLOSED" : "OPEN")
-                      << " direction="
-                      << arcDirectionNameForLog(expectedDirection)
-                      << " measuredDirection="
-                      << arcDirectionNameForLog(
-                             polarDirection.measuredDirection)
-                      << " centroidX="
-                      << polarDirection.arithmeticCentroid.x
-                      << " centroidY="
-                      << polarDirection.arithmeticCentroid.y
-                      << " accumulatedPolarDeg="
-                      << polarDirection.accumulatedPolarAngleRadians *
-                             kRadiansToDegrees
-                      << " absoluteAccumulatedPolarDeg="
-                      << std::abs(
-                             polarDirection.accumulatedPolarAngleRadians) *
-                             kRadiansToDegrees
-                      << " evaluatedSpans="
-                      << polarDirection.evaluatedSpanCount
-                      << " result=REJECT reason=" << reason
-                      << std::endl;
-            rejectedContours++;
-            continue;
+        // Arc classification supplies the direction. Retain the optional
+        // second opinion for profiles that explicitly request it.
+        if (parameters.enablePolarDirectionFilter) {
+            const auto polar = calculatePolarDirectionStats(
+                xpos, ypos, curve_limits[i], curve_limits[i + 1], closed, expectedDirection);
+            if (options.verboseLogs) {
+                detailLog << "[fitellipse_polar_direction] frame=" << frame_id
+                          << " contour=" << i << " topology=" << (closed ? "CLOSED" : "OPEN")
+                          << " direction=" << arcDirectionNameForLog(expectedDirection)
+                          << " measuredDirection=" << arcDirectionNameForLog(polar.measuredDirection)
+                          << " centroidX=" << polar.arithmeticCentroid.x << " centroidY=" << polar.arithmeticCentroid.y
+                          << " accumulatedPolarDeg=" << polar.accumulatedPolarAngleRadians * kRadiansToDegrees
+                          << " evaluatedSpans=" << polar.evaluatedSpanCount
+                          << " result=" << (polar.passes ? "PASS" : "REJECT")
+                          << " reason=" << (!polar.geometryValid ? "POLAR_DIRECTION_DEGENERATE" :
+                                            polar.passes ? "CONSISTENT" : "POLAR_DIRECTION_MISMATCH") << std::endl;
+            }
+            if (!polar.passes) {
+                ++polarDirectionRejectedContours;
+                ++rejectedContours;
+                continue;
+            }
+            ++polarDirectionPassedContours;
         }
-        if (parameters.enablePolarDirectionFilter) ++polarDirectionPassedContours;
-        detailLog << "[fitellipse_polar_direction] frame=" << frame_id
-                  << " contour=" << i
-                  << " topology=" << (closed ? "CLOSED" : "OPEN")
-                  << " direction="
-                  << arcDirectionNameForLog(expectedDirection)
-                  << " measuredDirection="
-                  << arcDirectionNameForLog(
-                         polarDirection.measuredDirection)
-                  << " centroidX=" << polarDirection.arithmeticCentroid.x
-                  << " centroidY=" << polarDirection.arithmeticCentroid.y
-                  << " accumulatedPolarDeg="
-                  << polarDirection.accumulatedPolarAngleRadians *
-                         kRadiansToDegrees
-                  << " absoluteAccumulatedPolarDeg="
-                  << std::abs(
-                         polarDirection.accumulatedPolarAngleRadians) *
-                         kRadiansToDegrees
-                  << " evaluatedSpans="
-                  << polarDirection.evaluatedSpanCount
-                  << " result=" << (parameters.enablePolarDirectionFilter ? "PASS" : "DISABLED") << std::endl;
 
         // Adaptive residuals select the next fit's points; they do not reject
         // an otherwise valid contour by median/P90/support-ratio quality gates.
@@ -715,14 +661,12 @@ int fitellipseImpl(double* xpos,
                   << " thresholdPx=" << adaptiveThreshold << " stop=" << fit.stopReason << std::endl;
 
         // 前级已给出稳定方向，因此公开单圆类型不再依赖拟合阶段猜测。
-        const ArcDirection singleMarkerDirection = expectedDirection;
 
         EllipseCandidate candidate;
         candidate.contourIndex = i;
-        candidate.numPoints = static_cast<int>(inlierCount);
         candidate.direction = expectedDirection;
         candidate.singleMarkerType =
-            singleMarkerDirection == ArcDirection::Clockwise
+            expectedDirection == ArcDirection::Clockwise
                 ? EllipseMarkerType::ClockwiseSingleEllipse
                 : EllipseMarkerType::CounterClockwiseSingleEllipse;
         candidate.closed = closed;
@@ -731,10 +675,10 @@ int fitellipseImpl(double* xpos,
         candidate.majorAxis = majorAxis;
         candidate.minorAxis = minorAxis;
         candidate.medianResidual = medianResidual;
-        candidate.p90Residual = p90Residual;
-        candidate.inlierRatio = inlierRatio;
+        candidate.meanX = fit.model.meanX;
+        candidate.meanY = fit.model.meanY;
+        candidate.coefficients = fit.model.coefficients;
         candidate.supportPointIndices = std::move(fit.support);
-        candidates.push_back(candidate);
 
         // 所有单椭圆过滤条件均通过。此时只形成候选，不立即写入 markers。
         detailLog << "[fitellipse] frame=" << frame_id
@@ -753,17 +697,18 @@ int fitellipseImpl(double* xpos,
                   << " inliers=" << inlierCount << '/' << numPoints
                   << " inlierRatio=" << inlierRatio
                   << " result=CANDIDATE" << std::endl;
+        candidates.push_back(std::move(candidate));
     }
 
     // ---------- 8. 枚举所有满足硬条件的同心候选对 ----------
     std::vector<CandidatePair> candidatePairs;
-    for (int first = 0; first < static_cast<int>(candidates.size()); ++first) {
-        for (int second = first + 1; second < static_cast<int>(candidates.size()); ++second) {
-            const double firstArea = candidates[first].majorAxis * candidates[first].minorAxis;
-            const double secondArea = candidates[second].majorAxis * candidates[second].minorAxis;
-            const int innerIndex = firstArea < secondArea ? first : second;
-            const int outerIndex = firstArea < secondArea ? second : first;
-            const EllipseCandidate& inner = candidates[innerIndex];
+    std::vector<int> outerIndices;
+    for (int i = 0; i < static_cast<int>(candidates.size()); ++i)
+        if (candidates[i].direction == ArcDirection::CounterClockwise) outerIndices.push_back(i);
+    for (int innerIndex = 0; innerIndex < static_cast<int>(candidates.size()); ++innerIndex) {
+        const EllipseCandidate& inner = candidates[innerIndex];
+        if (inner.direction != ArcDirection::Clockwise) continue;
+        for (const int outerIndex : outerIndices) {
             const EllipseCandidate& outer = candidates[outerIndex];
 
             const double dx = inner.centerX - outer.centerX;
@@ -771,18 +716,8 @@ int fitellipseImpl(double* xpos,
             const double centerDistance = std::hypot(dx, dy);
             const double centerDistanceThreshold = parameters.minCenterDistanceThreshold;
             const bool centerMatched = !parameters.enableCenterDistance || centerDistance < centerDistanceThreshold;
-            // Image y points down: the bright center / dark ring has CW inner
-            // and CCW outer boundaries. Area is used only to name inner/outer.
-            const bool expectedDirections =
-                inner.direction == ArcDirection::Clockwise &&
-                outer.direction == ArcDirection::CounterClockwise;
-            const bool pairAccepted = centerMatched && expectedDirections;
-            const char* pairReason = !expectedDirections
-                                         ? "INNER_OUTER_DIRECTION"
-                                     : !centerMatched
-                                         ? "CENTER_DISTANCE"
-                                         : "ALL_CONDITIONS_PASSED";
-            detailLog << "[ellipse_pair] frame=" << frame_id
+            const bool nested = centerMatched && containsInnerSupport(outer, inner, xpos, ypos);
+            if (options.verboseLogs) detailLog << "[ellipse_pair] frame=" << frame_id
                       << " innerContour=" << inner.contourIndex
                       << " outerContour=" << outer.contourIndex
                       << " innerDirection="
@@ -791,10 +726,11 @@ int fitellipseImpl(double* xpos,
                       << arcDirectionNameForLog(outer.direction)
                       << " centerDistance=" << centerDistance
                       << " centerThreshold=" << centerDistanceThreshold
-                      << " result=" << (pairAccepted ? "ACCEPT" : "REJECT")
-                      << " reason=" << pairReason << std::endl;
+                      << " result=" << (nested ? "ACCEPT" : "REJECT")
+                      << " reason=" << (!centerMatched ? "CENTER_DISTANCE" :
+                                          nested ? "ALL_CONDITIONS_PASSED" : "NOT_NESTED") << std::endl;
 
-            if (!pairAccepted) {
+            if (!nested) {
                 continue;
             }
 

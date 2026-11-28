@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <numeric>
 #include <sstream>
 #include <utility>
 
@@ -254,7 +253,7 @@ double orderedEditCost(const std::vector<double>& first,
                        std::vector<double>& row,
                        SubstitutionCost substitutionCost)
 {
-    if (first.empty() && second.empty()) {
+    if (missingPenalty == 0.0 || (first.empty() && second.empty())) {
         return 0.0;
     }
 
@@ -274,7 +273,7 @@ double orderedEditCost(const std::vector<double>& first,
                 + substitutionCost(first[i - 1], second[j - 1]);
             const double remove = above + missingPenalty;
             const double insert = row[j - 1] + missingPenalty;
-            row[j] = std::min({replace, remove, insert});
+            row[j] = std::min(replace, std::min(remove, insert));
             diagonal = above;
         }
     }
@@ -312,22 +311,32 @@ double neighborhoodAngleCost(const PointDescriptor& first,
         return 1.0;
     }
 
+    const auto angleDifference = [](double a, double b) {
+        return std::min(std::abs(a - b) / 0.125, 1.0);
+    };
+    if (missingPenalty == 0.0) return 0.0;
+
     // 循环间隔序列没有固定起点。枚举目标序列的循环位移，并同时允许反向，
     // 用最小编辑代价处理视角变化与邻居漏检。这里只比较夹角，不使用度数差。
     double best = std::numeric_limits<double>::infinity();
     std::vector<double> candidate = second.cyclicAngleGaps;
+    const bool equalLength = candidate.size() == first.cyclicAngleGaps.size();
+    // With equal lengths, any gapped path pays for at least one insertion
+    // and one deletion. Compare normalized costs, as returned by orderedEditCost.
+    const double gapLowerBound = 2.0 * missingPenalty / candidate.size();
     for (int orientation = 0; orientation < 2; ++orientation) {
         for (std::size_t shift = 0; shift < candidate.size(); ++shift) {
-            const double cost = orderedEditCost(
-                first.cyclicAngleGaps,
-                candidate,
-                missingPenalty,
-                editRow,
-                [](double a, double b) {
-                    // 0.125 圈即 45°；达到该差值时单项代价饱和。
-                    return std::min(std::abs(a - b) / 0.125, 1.0);
-                });
-            best = std::min(best, cost);
+            if (equalLength) {
+                double direct = 0.0;
+                for (std::size_t i = 0; i < candidate.size(); ++i)
+                    direct += angleDifference(first.cyclicAngleGaps[i], candidate[i]);
+                best = std::min(best, direct / candidate.size());
+                if (best == 0.0) return best;
+            }
+            if (!equalLength || best > gapLowerBound) {
+                best = std::min(best, orderedEditCost(first.cyclicAngleGaps, candidate,
+                                                      missingPenalty, editRow, angleDifference));
+            }
             std::rotate(candidate.begin(), candidate.begin() + 1, candidate.end());
         }
         // 枚举完所有起点后已回到原顺序，再翻转一次即可检查另一方向。
@@ -634,7 +643,7 @@ MarkerMatchResult matchMarkerPoints(
         const int assignedColumn = assignment[sourceIndex];
         if (assignedColumn >= 0 && assignedColumn < targetCount
             && realCosts[sourceIndex][assignedColumn].total
-                < parameters.forbiddenCost * 0.5) {
+                < parameters.forbiddenCost) {
             MarkerMatchPair pair;
             pair.sourceIndex = sourceIndex;
             pair.targetIndex = assignedColumn;

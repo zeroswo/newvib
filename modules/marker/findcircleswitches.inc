@@ -9,7 +9,7 @@ FC_SWITCH(enableTurnConsistency, true, "弧段方向", "启用转向一致性过
 FC_SWITCH(enableArcReconnect, true, "弧段重连", "启用弧段重连")
 FC_SWITCH(enableDiscriminantFilter, true, "椭圆拟合", "启用判别式过滤（Δ < 0）")
 FC_SWITCH(enableAspectRatio, true, "椭圆拟合", "启用长短轴比过滤")
-FC_SWITCH(enablePolarDirectionFilter, true, "椭圆拟合", "启用极角方向过滤")
+FC_SWITCH(enablePolarDirectionFilter, false, "椭圆拟合", "额外复核极角方向")
 FC_SWITCH(enableEllipseRefit, true, "内点迭代拟合", "启用内点迭代重拟合")
 FC_SWITCH(enableCenterDistance, true, "同心配对与中心融合", "启用同心圆心距离约束")
 FC_SWITCH(enableResidualWeighting, true, "同心配对与中心融合", "启用融合残差权重")

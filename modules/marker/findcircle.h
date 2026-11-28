@@ -57,7 +57,7 @@ int fitellipse(double* xpos, double* ypos, int* curve_limits,
 /*
  * Shared runtime algorithm inputs:
  * - img: source ROI. The current CUDA path expects an 8-bit, single-channel
- *   image; findcircle clones it before passing the contiguous pixel buffer.
+ *   image; only non-contiguous inputs need a packed copy for upload.
  * - sigma: Gaussian standard deviation in pixels. Use 0 to skip Gaussian
  *   smoothing. Larger values suppress more noise but can blur narrow gaps.
  * - th_h: high gradient-magnitude threshold that seeds hysteresis chains.

@@ -5,7 +5,7 @@
 // 第一次阅读建议从 findcircleImpl() 开始，按以下顺序追踪：
 //   图像准备 -> CUDA 亚像素边缘提取 -> 链式轮廓导出
 //   -> processArcContours()（方向分类/约束搜索与Kasa合并/极角排序）
-//   -> fitellipseImpl()（重心极角预筛/椭圆拟合/同心配对/结果输出）。
+//   -> fitellipseImpl()（椭圆拟合/同心配对/结果输出）。
 // CPU 端细节分别位于 findcircle_arc.cpp 和 findcircle_fit.cpp。
 
 #include <algorithm>
@@ -647,6 +647,18 @@ __global__
     }
 }
 
+__global__ void initializeEdgeMaps(double* edgeX, double* edgeY, int* next, int* prev,
+                                   int* valid, int width, int height)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= width || y >= height) return;
+    const int index = x + y * width;
+    edgeX[index] = edgeY[index] = -1.0;
+    next[index] = prev[index] = -1;
+    valid[index] = 0;
+}
+
 // 使用Devernay方法计算亚像素边缘点。
 __global__
     void cu_compute_edge_points(double* Ex, double* Ey, double* modG, double* Gx, double* Gy, int rows, int cols) {
@@ -695,8 +707,7 @@ __global__
 __global__
     void cu_chain_edge_points(int* next, int* prev, double* Ex, double* Ey, double* Gx, double* Gy,
                               int rows, int cols) {
-    int x, y, i, j, alt;
-    int dx, dy, to;
+    int x, y, i, j, to;
 
     x = blockIdx.x * blockDim.x + threadIdx.x +
         kChainSearchRadiusPixels;
@@ -751,8 +762,7 @@ __global__
 __global__
     void cu_cut_edge_points(int* next, int* prev, double* Ex, double* Ey, double* Gx, double* Gy,
                             int rows, int cols) {
-    int x, y, i, j, alt;
-    int dx, dy, to;
+    int x, y, i, j, to;
 
     x = blockIdx.x * blockDim.x + threadIdx.x +
         kChainSearchRadiusPixels;
@@ -1040,7 +1050,7 @@ void list_chained_edge_points(double** x, double** y, int* N, int** curve_limits
 
 void devernayImpl(double** x, double** y, int* N, int** curve_limits,
                   bool** curve_closed, int* M,
-                  uchar* image, uchar* gauss, int rows, int cols,
+                  uchar* image, int rows, int cols,
                   double sigma, double th_high, double th_low,
                   const FindCircleRunOptions& options) {
     const auto devernayTotalStart = FindCircleClock::now();
@@ -1104,44 +1114,15 @@ void devernayImpl(double** x, double** y, int* N, int** curve_limits,
     cudaMalloc(&tmp, (cols * rows * sizeof(double)));
     uchar* gaussK;//高斯滤波结果
     cudaMalloc(&gaussK, (cols * rows * sizeof(uchar)));
-    // cu_compute_edge_points
-    double* tmpEx;//主机端临时存储,这两个是在CPU内存上分配的（使用malloc而非cudaMalloc）
-    tmpEx = (double*)malloc(cols * rows * sizeof(double));
-    double* tmpEy;
-    tmpEy = (double*)malloc(cols * rows * sizeof(double));
-    // 将 Ex 和 Ey 初始化为所有像素的非边缘点,将所有像素初始化为-1，表示默认状态下没有像素是边缘点
-    for (int i = 0; i < cols * rows; i++) {
-        tmpEx[i] = tmpEy[i] = -1.0;
-    }
-    cudaMemcpy(Ex, tmpEx, cols * rows * sizeof(double), cudaMemcpyHostToDevice);
-    cudaMemcpy(Ey, tmpEy, cols * rows * sizeof(double), cudaMemcpyHostToDevice);
-    // cu_chain_edge_points
-    int* tmpNext;
-    tmpNext = (int*)malloc(cols * rows * sizeof(int));
-    int* tmpPrev;
-    tmpPrev = (int*)malloc(cols * rows * sizeof(int));
-    // Initialize next and prev as non linked
-    for (int i = 0; i < cols * rows; i++) {
-        tmpNext[i] = tmpPrev[i] = -1;
-    }
-    //执行的是从CPU（主机）内存到GPU（设备）内存的数据传输操作
-    //next：目标地址之前通过cudaMalloc在GPU上分配的内存
-    //tmpNext：源地址，是在CPU上分配并初始化的数组,cols * rows * sizeof(int)：要复制的字节数，即整个图像大小的整型数据
-    //cudaMemcpyHostToDevice：指定复制方向，从主机(CPU)到设备(GPU)
-    cudaMemcpy(next, tmpNext, cols * rows * sizeof(int), cudaMemcpyHostToDevice);
-    cudaMemcpy(prev, tmpPrev, cols * rows * sizeof(int), cudaMemcpyHostToDevice);
-    //cu_thresholds_with_hysteresis
-    int* valid;//声明一个整型指针变量valid，用于在GPU上表示每个像素是否有效
-    cudaMalloc(&valid, (cols * rows * sizeof(int)));//为其在GPU上分配足够存储整个图像所有像素状态的内存
-    int* tmpValid;//在CPU端创建对应的临时变量tmpValid
-    tmpValid = (int*)malloc(cols * rows * sizeof(int));//使用malloc在CPU内存上分配相同大小的空间
-    for (int i = 0; i < cols * rows; i++) {//初始化tmpValid数组，将所有元素设置为FALSE
-        tmpValid[i] = FALSE;
-    }
-    cudaMemcpy(valid, tmpValid, cols * rows * sizeof(int), cudaMemcpyHostToDevice);//将初始化后的tmpValid数组从CPU内存复制到GPU内存的valid变量
-    // Data transfer image pixel to device图像数据传输
-    cudaMemcpy(img, image, cols * rows * sizeof(uchar), cudaMemcpyHostToDevice);
-    cudaMemcpy(gaussK, gauss, cols * rows * sizeof(uchar), cudaMemcpyHostToDevice);
+    const size_t pixels = static_cast<size_t>(cols) * rows;
+    double* tmpEx = static_cast<double*>(malloc(pixels * sizeof(double)));
+    double* tmpEy = static_cast<double*>(malloc(pixels * sizeof(double)));
+    int* tmpNext = static_cast<int*>(malloc(pixels * sizeof(int)));
+    int* tmpPrev = static_cast<int*>(malloc(pixels * sizeof(int)));
+    int* tmpValid = static_cast<int*>(malloc(pixels * sizeof(int)));
+    int* valid;
+    cudaMalloc(&valid, pixels * sizeof(int));
+    cudaMemcpy(img, image, pixels * sizeof(uchar), cudaMemcpyHostToDevice);
 
     // 运行亚像素边缘检测核心 - CUDA 内核
     // 使用流确保内核在同一任务中
@@ -1152,6 +1133,8 @@ void devernayImpl(double** x, double** y, int* N, int** curve_limits,
     cudaEventCreate(&start);
     cudaEventCreate(&stop);
     cudaEventRecord(start);
+    initializeEdgeMaps<<<numberOfBlocks, threadsPerBlock, 0, stream>>>(
+        Ex, Ey, next, prev, valid, cols, rows);
     {
         const auto now = FindCircleClock::now();
         setupMs = elapsedMilliseconds(stageStart, now);
@@ -1381,7 +1364,7 @@ void devernay(double** x, double** y, int* N, int** curve_limits,
               double sigma, double th_high, double th_low)
 {
     devernayImpl(x, y, N, curve_limits, curve_closed, M,
-                 image, gauss, rows, cols, sigma, th_high, th_low,
+                 image, rows, cols, sigma, th_high, th_low,
                  kDeveloperTestRunOptions);
 }
 
@@ -1391,11 +1374,8 @@ int findcircleImpl(cv::Mat img, double sigma, double th_h, double th_l,
 {
     const auto findCircleTotalStart = FindCircleClock::now();
     std::ostream& detailLog = detailLogStream(options.verboseLogs);
-    Mat oriImage, grayImage, dstImage;
-    oriImage = img;
 
-    // 只检查一次空图即可（去重）
-    if (oriImage.empty()) {
+    if (img.empty()) {
         detailLog << "Image load error!" << std::endl;
         std::cout << "[findcircle_timing]"
                   << " mode=" << options.timingMode
@@ -1406,30 +1386,24 @@ int findcircleImpl(cv::Mat img, double sigma, double th_h, double th_l,
         return -1;
     }
 
-    // 直接用原图，不需要srcImage
-    grayImage = oriImage.clone();
-    dstImage = grayImage;
+    // The device upload consumes packed rows; an ROI can have a larger stride.
+    const Mat grayImage = img.isContinuous() ? img : img.clone();
 
     double* x;
     double* y;
     int* curve_limits;
     bool* curve_closed;
     int N, M;
-    double S = sigma;
-    double H = th_h;
-    double L = th_l;
 
-    const int imgHeight = dstImage.rows;
-    const int imgWidth = dstImage.cols;
-    uchar* pSrc = grayImage.data;
-    uchar* pDst = dstImage.data;
+    const int imgHeight = grayImage.rows;
+    const int imgWidth = grayImage.cols;
     const auto inputPreparedAt = FindCircleClock::now();
     const double inputPrepareMs = elapsedMilliseconds(
         findCircleTotalStart, inputPreparedAt);
 
     const auto devernayStart = FindCircleClock::now();
     devernayImpl(&x, &y, &N, &curve_limits, &curve_closed, &M,
-                 pSrc, pDst, imgHeight, imgWidth, S, H, L, options);
+                 grayImage.data, imgHeight, imgWidth, sigma, th_h, th_l, options);
     const double devernayMs = elapsedMilliseconds(
         devernayStart, FindCircleClock::now());
     const int extractedContourCount = M;
@@ -1437,7 +1411,7 @@ int findcircleImpl(cv::Mat img, double sigma, double th_h, double th_l,
 
     // CPU 后端分成两个独立阶段：
     // 1. 方向分类、碎弧重连，并在扁平化前删除最终仍为 UNKNOWN 的轮廓；
-    // 2. 对剩余已知方向轮廓执行重心极角预筛、椭圆拟合和同心配对。
+    // 2. 对剩余已知方向轮廓执行椭圆拟合和同心配对。
     std::vector<ArcDirection> curveDirections;
     const ArcProcessingStats arcStats = processArcContours(
         x, y, curve_limits, curve_closed, N, M,

@@ -42,6 +42,54 @@ void testEpipolarGate()
     require(spatial(offEpipolarLine).pairs.size() == 1, "Zero threshold did not disable the epipolar gate");
 }
 
+void testAssignmentCosts()
+{
+    const std::vector<MarkerMatchPoint> source{{12, 18, EllipseMarkerType::ClockwiseSingleEllipse}};
+    const std::vector<MarkerMatchPoint> target{{13, 19, EllipseMarkerType::ConcentricEllipse}};
+    MarkerMatchParameters p;
+    p.forbiddenCost = 2.0;
+    // Pair = 1.2, leaving both unmatched = 1.5. Both are below the sentinel.
+    const auto matched = matchMarkerPoints(source, target, MarkerMatchMode::Temporal, p);
+    require(matched.ok && matched.pairs.size() == 1 &&
+            matched.unmatchedSourceIndices.empty() && matched.unmatchedTargetIndices.empty(),
+            "Assignment dropped a valid match above half the forbidden cost");
+    p.typeCosts.clockwiseToConcentric = 1.6;
+    const auto missing = matchMarkerPoints(source, target, MarkerMatchMode::Temporal, p);
+    require(missing.ok && missing.pairs.empty() && missing.unmatchedSourceIndices.size() == 1 &&
+            missing.unmatchedTargetIndices.size() == 1, "Assignment forced an expensive match");
+}
+
+void testCyclicAngleMatching()
+{
+    // Each gap is expressed in 1/32 turns. The unique center type pins its
+    // match, so the public result exposes the center's angular edit cost.
+    const auto layout = [](std::initializer_list<int> gaps) {
+        std::vector<MarkerMatchPoint> points{{0, 0, EllipseMarkerType::ConcentricEllipse}};
+        int start = 0;
+        for (int gap : gaps) {
+            const double angle = start * (2 * std::acos(-1.0) / 32);
+            points.push_back({20 * std::cos(angle), 20 * std::sin(angle)});
+            start += gap;
+        }
+        return points;
+    };
+    const auto source = layout({2, 5, 9, 16});
+    const auto check = [&](std::initializer_list<int> gaps, double penalty, double expected) {
+        MarkerMatchParameters p;
+        p.typeCosts.clockwiseToConcentric = 3.0;
+        p.missingNeighborPenalty = penalty;
+        const auto match = matchMarkerPoints(source, layout(gaps), MarkerMatchMode::Temporal, p);
+        require(match.ok && !match.pairs.empty() && match.pairs[0].sourceIndex == 0 &&
+                match.pairs[0].targetIndex == 0 &&
+                std::abs(match.pairs[0].cost.neighborhoodAngle - expected) < 1e-12,
+                "Unexpected cyclic angle cost");
+    };
+    check({5, 2, 16, 9}, 0.75, 0.0);       // Rotation plus reversal.
+    check({3, 5, 10, 14}, 0.75, 0.25);    // Direct substitutions win.
+    check({3, 5, 10, 14}, 0.125, 0.1875); // Deletion and insertion win.
+    check({3, 5, 8, 6, 10}, 0.125, 0.175); // Different neighbor counts.
+}
+
 void testSearch()
 {
     using namespace autoimaging;
@@ -175,6 +223,8 @@ int main(int argc, char **argv)
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, output);
     try {
         testEpipolarGate();
+        testAssignmentCosts();
+        testCyclicAngleMatching();
         testSearch(); testCsv(output); ImagingOptimizationTestAccess::testUiAndSampling(app, output);
         std::cout << "PASS: epipolar gate, full scan, Fibonacci, ROI restart, CSV, profile migration, queued sampling, failure/cancel and UI state\n";
     } catch (const std::exception &e) { std::cerr << "FAIL: " << e.what() << '\n'; return 1; }

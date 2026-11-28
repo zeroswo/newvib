@@ -3,6 +3,7 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <opencv2/imgproc.hpp>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
@@ -113,6 +114,79 @@ void fixtures(std::ostream& snapshot)
         arc(10000, 10000, 3000, pi, pi / 2)}, p, snapshot);
 }
 
+// Exercise the production ellipse stage with known geometry, independent of
+// rasterization and the edge detector. Image y grows downward.
+void checkRing(double innerX, double innerY, double innerOffset, bool expectRing)
+{
+    std::vector<double> x, y;
+    int limits[] = {0, 96, 192};
+    const ArcDirection directions[] = {ArcDirection::Clockwise, ArcDirection::CounterClockwise};
+    const bool closed[] = {true, true};
+    for (int ring = 0; ring < 2; ++ring) {
+        for (int i = 0; i < 96; ++i) {
+            const double angle = (ring == 0 ? 1 : -1) * 2 * std::acos(-1.0) * i / 96;
+            x.push_back(64 + (ring == 0 ? innerOffset : 0) +
+                        (ring == 0 ? innerX : 24) * std::cos(angle));
+            y.push_back(64 + (ring == 0 ? innerY : 20) * std::sin(angle));
+        }
+    }
+    std::vector<Point2D> markers;
+    fitellipseImpl(x.data(), y.data(), limits, directions, closed, markers,
+                   2, 0, 0, {false, false, "RING_TEST", {}});
+    const bool correct = expectRing
+        ? markers.size() == 1 && markers[0].type == EllipseMarkerType::ConcentricEllipse
+        : markers.size() == 2 && markers[0].type == EllipseMarkerType::ClockwiseSingleEllipse &&
+          markers[1].type == EllipseMarkerType::CounterClockwiseSingleEllipse;
+    if (!correct) throw std::runtime_error("Wrong classification for inner semiaxes " +
+        std::to_string(innerX) + ", " + std::to_string(innerY) +
+        " and offset " + std::to_string(innerOffset));
+}
+
+void checkRenderedRing(double angle, int contrast)
+{
+    // Supersample then area-average. Low-resolution pixel (x,y) corresponds
+    // to the center of its 4x4 block, offset (1.5,1.5) in the drawing.
+    cv::Mat drawing(512, 512, CV_8UC1, cv::Scalar(128 + contrast));
+    const cv::Point center(253, 259);
+    cv::ellipse(drawing, center, {108, 84}, angle, 0, 360, 128 - contrast, -1);
+    cv::ellipse(drawing, center, {68, 52}, angle, 0, 360, 128 + contrast, -1);
+    cv::Mat image;
+    cv::resize(drawing, image, {128, 128}, 0, 0, cv::INTER_AREA);
+    std::vector<Point2D> markers;
+    findcircle(image, FindCircleParameters{}, markers);
+    if (markers.size() != 1 || markers[0].type != EllipseMarkerType::ConcentricEllipse)
+        throw std::runtime_error("Expected one ring in rendered image");
+    const double error = std::hypot(markers[0].x - (center.x - 1.5) / 4,
+                                    markers[0].y - (center.y - 1.5) / 4);
+    std::cout << "RENDERED angle=" << angle << " contrast=" << contrast
+              << " centerErrorPx=" << error << '\n';
+    if (!(error < 0.5)) throw std::runtime_error("Rendered center error exceeded 0.5 px");
+}
+
+void checkOptionalDirectionFilter()
+{
+    // A known clockwise ellipse with a deliberately inconsistent upstream
+    // label distinguishes trusting classification from rechecking winding.
+    auto curve = arc(64, 64, 20, 0, 2 * std::acos(-1.0), true);
+    std::vector<double> x, y;
+    for (const auto& p : curve.points) { x.push_back(p.x); y.push_back(p.y); }
+    int limits[] = {0, static_cast<int>(x.size())};
+    const ArcDirection supplied[] = {ArcDirection::CounterClockwise};
+    const bool closed[] = {true};
+    FindCircleParameters parameters;
+    for (int trial = 0; trial < 2; ++trial) {
+        if (trial == 1) parameters.enablePolarDirectionFilter = true;
+        std::vector<Point2D> markers;
+        fitellipseImpl(x.data(), y.data(), limits, supplied, closed, markers, 1, 0, 0,
+                       {false, false, "WINDING_TEST", parameters});
+        if (trial == 0 && (markers.size() != 1 ||
+            markers.front().type != EllipseMarkerType::CounterClockwiseSingleEllipse))
+            throw std::runtime_error("Default fit did not use the supplied contour direction");
+        if (trial == 1 && !markers.empty())
+            throw std::runtime_error("Explicit winding check accepted an inconsistent contour");
+    }
+}
+
 void measurement(const QString& input, int repetitions, std::ostream& snapshot)
 {
     QVector<OfflineImagePair> pairs;
@@ -174,6 +248,13 @@ int main(int argc, char** argv)
         // from synthetic warm-up; repeats 1..N are the warm steady-state samples.
         measurement(QString::fromLocal8Bit(argv[2]), std::stoi(argv[3]), measuredSnapshot);
         fixtures(syntheticSnapshot);
+        checkRing(21, 18, 1.5, true);
+        checkRing(18, 22, 0, false);  // Rotated long axis crosses outer minor axis.
+        checkRing(23, 18, 1.5, false);  // Widths fit, but the centers are offset.
+        checkRenderedRing(0, 80);
+        checkRenderedRing(37, 40);
+        checkRenderedRing(75, 25);
+        checkOptionalDirectionFilter();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

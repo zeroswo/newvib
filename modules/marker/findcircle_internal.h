@@ -15,7 +15,7 @@ namespace findcircle_internal {
 // 内部调用顺序：
 // findcircle.cu/CUDA 边缘链导出
 //   -> findcircle_arc.cpp/方向分类 -> findcircle.cu/GPU Kasa -> CPU 合并与极角排序
-//   -> findcircle_fit.cpp/重心极角预筛、椭圆拟合、同心配对与 marker 输出。
+//   -> findcircle_fit.cpp/椭圆拟合、同心配对与 marker 输出。
 // 本头文件只放跨编译单元共享的运行选项、计时结果和内部函数声明，
 // 不作为仓库外调用接口。
 using FindCircleClock = std::chrono::steady_clock;
