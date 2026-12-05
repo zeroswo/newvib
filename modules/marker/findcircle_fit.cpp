@@ -1,14 +1,8 @@
 #include "findcircle_internal.h"
 
 // 本文件负责已知方向轮廓的几何验收和公开 marker 输出。
-// 完整流程：
-//   1. 防御性拒绝 UNKNOWN；
-//   2. 可按配置用重心极角复核方向；
-//   3. 最小二乘初拟合，按自适应MAD门限迭代内点重拟合，最终验收尺寸和形状；
-//   4. 在相反方向候选中寻找合法内外圈并做互斥同心配对；
-//   5. 输出三种 marker 类型，同时携带支撑轮廓最终闭合状态。
-
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <climits>
 #include <cmath>
@@ -22,13 +16,6 @@
 
 namespace {
 
-constexpr double kPi = 3.14159265358979323846;
-constexpr double kRadiansToDegrees = 180.0 / kPi;
-
-// ============================================================================
-// 极角方向、椭圆质量和同心配对参数。三组过滤按本文件顶部流程依次生效。
-// ============================================================================
-
 // Statistical definitions remain fixed; all business thresholds are runtime inputs.
 constexpr double kMedianPercentile = 0.50;
 constexpr double kP90Percentile = 0.90;
@@ -36,8 +23,6 @@ constexpr double kMadToGaussianSigmaScale = 1.4826;
 // Five independent coefficients require at least five supporting points.
 constexpr int kMinimumEllipseSolvePoints = 5;
 
-constexpr double kPolarZeroEpsilon = 1e-12;
-constexpr double kCoincidentPointDistancePixels = 1e-6;
 constexpr double kResidualGradientSquaredEpsilon = 1e-12;
 
 const char* arcDirectionNameForLog(ArcDirection direction)
@@ -52,122 +37,10 @@ const char* arcDirectionNameForLog(ArcDirection direction)
     }
 }
 
-struct PolarDirectionStats {
-    int evaluatedSpanCount = 0;
-    cv::Point2d arithmeticCentroid;
-    double accumulatedPolarAngleRadians = 0.0;
-    ArcDirection measuredDirection = ArcDirection::Unknown;
-    bool geometryValid = false;
-    bool passes = false;
-};
-
-double vectorNorm(const cv::Point2d& value)
-{
-    return std::sqrt(value.x * value.x + value.y * value.y);
-}
-
-bool pointsCoincide(const cv::Point2d& first, const cv::Point2d& second)
-{
-    return vectorNorm(first - second) <=
-           kCoincidentPointDistancePixels;
-}
-
-PolarDirectionStats calculatePolarDirectionStats(
-    const double* xpos,
-    const double* ypos,
-    int begin,
-    int end,
-    bool closed,
-    ArcDirection expectedDirection)
-{
-    PolarDirectionStats stats;
-    if (xpos == nullptr || ypos == nullptr || begin < 0 || end <= begin) {
-        return stats;
-    }
-
-    // 连续重复点不提供切线信息；闭环末尾若再次保存首点，也只保留一个。
-    std::vector<cv::Point2d> points;
-    points.reserve(end - begin);
-    for (int pointIndex = begin; pointIndex < end; ++pointIndex) {
-        const cv::Point2d point(xpos[pointIndex], ypos[pointIndex]);
-        if (!std::isfinite(point.x) || !std::isfinite(point.y)) {
-            return stats;
-        }
-        if (points.empty() || !pointsCoincide(points.back(), point)) {
-            points.push_back(point);
-        }
-    }
-    if (closed && points.size() > 1 &&
-        pointsCoincide(points.front(), points.back())) {
-        points.pop_back();
-    }
-    const int uniquePointCount = static_cast<int>(points.size());
-    if (uniquePointCount < 3) {
-        return stats;
-    }
-
-    cv::Point2d centroid(0.0, 0.0);
-    for (const cv::Point2d& point : points) {
-        centroid += point;
-    }
-    centroid *= 1.0 / static_cast<double>(points.size());
-    if (!std::isfinite(centroid.x) || !std::isfinite(centroid.y)) {
-        return stats;
-    }
-    stats.arithmeticCentroid = centroid;
-
-    std::vector<double> polarAngles;
-    polarAngles.reserve(points.size());
-    for (const cv::Point2d& point : points) {
-        const cv::Point2d radial = point - centroid;
-        const double radius = vectorNorm(radial);
-        if (!std::isfinite(radius) ||
-            radius <= kPolarZeroEpsilon) {
-            return stats;
-        }
-        const double angle = std::atan2(radial.y, radial.x);
-        if (!std::isfinite(angle)) {
-            return stats;
-        }
-        polarAngles.push_back(angle);
-    }
-
-    const int spanCount = closed
-                              ? uniquePointCount
-                              : uniquePointCount - 1;
-    stats.geometryValid = spanCount > 0;
-    for (int spanIndex = 0; spanIndex < spanCount; ++spanIndex) {
-        const int nextIndex = (spanIndex + 1) % uniquePointCount;
-        const double rawDifference =
-            polarAngles[nextIndex] - polarAngles[spanIndex];
-        const double span = std::atan2(std::sin(rawDifference),
-                                       std::cos(rawDifference));
-        if (!std::isfinite(span)) {
-            stats.geometryValid = false;
-            return stats;
-        }
-        stats.accumulatedPolarAngleRadians += span;
-        ++stats.evaluatedSpanCount;
-    }
-
-    if (stats.accumulatedPolarAngleRadians >
-        kPolarZeroEpsilon) {
-        stats.measuredDirection = ArcDirection::Clockwise;
-    } else if (stats.accumulatedPolarAngleRadians <
-               -kPolarZeroEpsilon) {
-        stats.measuredDirection = ArcDirection::CounterClockwise;
-    }
-    stats.passes = std::isfinite(stats.accumulatedPolarAngleRadians) &&
-                   stats.measuredDirection == expectedDirection;
-    return stats;
-}
-
 struct EllipseCandidate {
     int contourIndex;
     // direction retains the arc classifier result used by concentric pairing.
-    // singleMarkerType is the final public type after polar-direction verification.
     ArcDirection direction;
-    EllipseMarkerType singleMarkerType;
     // CUDA 拓扑、自闭合和重连之后的最终闭合状态。
     bool closed;
     double centerX;
@@ -204,13 +77,12 @@ bool containsInnerSupport(const EllipseCandidate& outer, const EllipseCandidate&
 
 struct MarkerResult {
     Point2D point;
-    std::vector<int> candidateIndices;
+    std::array<int, 2> candidateIndices;
     int order;
 };
 
 double candidateCenterWeight(const EllipseCandidate& candidate, const FindCircleParameters& parameters)
 {
-    if (!parameters.enableResidualWeighting) return static_cast<double>(candidate.supportPointIndices.size());
     // 点越多、典型残差越小，拟合中心的权重越高。
     // 残差设置下限，避免接近零的数值残差产生不受控的大权重。
     const double residual = std::max(candidate.medianResidual,
@@ -246,8 +118,7 @@ struct FittedEllipse {
 };
 
 bool fitEllipseOnce(const double* xpos, const double* ypos,
-                    const std::vector<int>& indices, const FindCircleParameters& parameters,
-                    FittedEllipse& model)
+                    const std::vector<int>& indices, FittedEllipse& model)
 {
     if (indices.size() < kMinimumEllipseSolvePoints) return false;
     model = {};
@@ -279,10 +150,7 @@ bool fitEllipseOnce(const double* xpos, const double* ypos,
     const double a = model.coefficients[0], b = model.coefficients[1];
     const double c = model.coefficients[2], d = model.coefficients[3], e = model.coefficients[4];
     const double discriminant = a * a - 4.0 * b;
-    // A=1 in this model. Keep the nonzero denominator guard even when the
-    // optional ellipse-type filter is disabled.
-    if (!std::isfinite(discriminant) || discriminant == 0.0) return false;
-    if (parameters.enableDiscriminantFilter && discriminant >= 0.0) return false;
+    if (!std::isfinite(discriminant) || discriminant >= 0.0) return false;
     model.centerX = (2.0 * b * c - a * d) / discriminant + model.meanX;
     model.centerY = (2.0 * d - a * c) / discriminant + model.meanY;
     const double up = 2.0 * (a * c * d - b * c * c - d * d + 4.0 * b * e - a * a * e);
@@ -357,14 +225,10 @@ bool refitEllipseInliers(const double* xpos, const double* ypos, int begin, int 
     result = {};
     result.support.reserve(end - begin);
     for (int index = begin; index < end; ++index) result.support.push_back(index);
-    if (!fitEllipseOnce(xpos, ypos, result.support, parameters, result.model) ||
+    if (!fitEllipseOnce(xpos, ypos, result.support, result.model) ||
         !estimateEllipseResiduals(xpos, ypos, result.support, result.model, parameters, result.residuals))
         return false;
 
-    if (!parameters.enableEllipseRefit) {
-        result.stopReason = "REFIT_DISABLED";
-        return true;
-    }
     for (int round = 0; round < parameters.maxEllipseRefitIterations; ++round) {
         ++result.selectionRounds;
         if (result.residuals.maximum <= result.residuals.threshold) {
@@ -382,7 +246,7 @@ bool refitEllipseInliers(const double* xpos, const double* ypos, int begin, int 
         }
         FittedEllipse nextModel;
         EllipseResidualStats nextResiduals;
-        if (!fitEllipseOnce(xpos, ypos, inliers, parameters, nextModel) ||
+        if (!fitEllipseOnce(xpos, ypos, inliers, nextModel) ||
             !estimateEllipseResiduals(xpos, ypos, inliers, nextModel, parameters, nextResiduals)) {
             result.stopReason = "DEGENERATE_REFIT_KEEP_LAST";
             break;
@@ -432,8 +296,6 @@ int fitellipseImpl(double* xpos,
     const int frame_id = debugFrameId.fetch_add(1, std::memory_order_relaxed);
     int rejectedContours = 0;
     int unknownDirectionRejectedContours = 0;
-    int polarDirectionPassedContours = 0;
-    int polarDirectionRejectedContours = 0;
     const auto emitFitTiming =
         [&](double debugWriteMs, bool debugImageSaved) {
             std::cout << "[fitellipse_timing]"
@@ -441,10 +303,6 @@ int fitellipseImpl(double* xpos,
                       << " frame=" << frame_id
                       << " debugWriteMs=" << debugWriteMs
                       << " debugSaved=" << (debugImageSaved ? 1 : 0)
-                      << " polarDirectionPassed="
-                      << polarDirectionPassedContours
-                      << " polarDirectionRejected="
-                      << polarDirectionRejectedContours
                       << " totalMs="
                       << elapsedMilliseconds(fitTotalStart,
                                              FindCircleClock::now())
@@ -578,7 +436,6 @@ int fitellipseImpl(double* xpos,
             continue;
         }
 
-        // 3.2 只检查累计极角方向；开放弧不补首尾边，不限制相邻跨度。
         const ArcDirection expectedDirection =
             curve_directions != nullptr
                 ? curve_directions[i]
@@ -597,31 +454,6 @@ int fitellipseImpl(double* xpos,
         }
         const bool closed =
             curve_closed != nullptr && curve_closed[i];
-        // Arc classification supplies the direction. Retain the optional
-        // second opinion for profiles that explicitly request it.
-        if (parameters.enablePolarDirectionFilter) {
-            const auto polar = calculatePolarDirectionStats(
-                xpos, ypos, curve_limits[i], curve_limits[i + 1], closed, expectedDirection);
-            if (options.verboseLogs) {
-                detailLog << "[fitellipse_polar_direction] frame=" << frame_id
-                          << " contour=" << i << " topology=" << (closed ? "CLOSED" : "OPEN")
-                          << " direction=" << arcDirectionNameForLog(expectedDirection)
-                          << " measuredDirection=" << arcDirectionNameForLog(polar.measuredDirection)
-                          << " centroidX=" << polar.arithmeticCentroid.x << " centroidY=" << polar.arithmeticCentroid.y
-                          << " accumulatedPolarDeg=" << polar.accumulatedPolarAngleRadians * kRadiansToDegrees
-                          << " evaluatedSpans=" << polar.evaluatedSpanCount
-                          << " result=" << (polar.passes ? "PASS" : "REJECT")
-                          << " reason=" << (!polar.geometryValid ? "POLAR_DIRECTION_DEGENERATE" :
-                                            polar.passes ? "CONSISTENT" : "POLAR_DIRECTION_MISMATCH") << std::endl;
-            }
-            if (!polar.passes) {
-                ++polarDirectionRejectedContours;
-                ++rejectedContours;
-                continue;
-            }
-            ++polarDirectionPassedContours;
-        }
-
         // Adaptive residuals select the next fit's points; they do not reject
         // an otherwise valid contour by median/P90/support-ratio quality gates.
         InlierEllipseFit fit;
@@ -635,15 +467,14 @@ int fitellipseImpl(double* xpos,
         const double majorAxis = fit.model.majorAxis, minorAxis = fit.model.minorAxis;
         const double aspectRatio = majorAxis / minorAxis;
         // Existing target size/shape constraints apply to the final refitted model.
-        if ((parameters.enableMinSemiAxis && minorAxis < parameters.minSemiAxis) ||
-            (parameters.enableMaxSemiAxis && majorAxis > parameters.maxSemiAxis)) {
+        if (minorAxis < parameters.minSemiAxis || majorAxis > parameters.maxSemiAxis) {
             detailLog << "[fitellipse] frame=" << frame_id << " contour=" << i
                       << " axes=" << majorAxis << ',' << minorAxis
                       << " result=REJECT reason=SIZE_OUT_OF_RANGE" << std::endl;
             ++rejectedContours;
             continue;
         }
-        if (parameters.enableAspectRatio && aspectRatio > parameters.maxAspectRatio) {
+        if (aspectRatio > parameters.maxAspectRatio) {
             detailLog << "[fitellipse] frame=" << frame_id << " contour=" << i
                       << " aspect=" << aspectRatio << " result=REJECT reason=ASPECT_RATIO" << std::endl;
             ++rejectedContours;
@@ -660,15 +491,9 @@ int fitellipseImpl(double* xpos,
                   << " maxRefits=" << parameters.maxEllipseRefitIterations
                   << " thresholdPx=" << adaptiveThreshold << " stop=" << fit.stopReason << std::endl;
 
-        // 前级已给出稳定方向，因此公开单圆类型不再依赖拟合阶段猜测。
-
         EllipseCandidate candidate;
         candidate.contourIndex = i;
         candidate.direction = expectedDirection;
-        candidate.singleMarkerType =
-            expectedDirection == ArcDirection::Clockwise
-                ? EllipseMarkerType::ClockwiseSingleEllipse
-                : EllipseMarkerType::CounterClockwiseSingleEllipse;
         candidate.closed = closed;
         candidate.centerX = centerx;
         candidate.centerY = centery;
@@ -686,8 +511,6 @@ int fitellipseImpl(double* xpos,
                   << " points=" << numPoints
                   << " direction=" << arcDirectionNameForLog(candidate.direction)
                   << " closed=" << candidate.closed
-                  << " singleType="
-                  << ellipseMarkerTypeName(candidate.singleMarkerType)
                   << " center=" << centerx << ',' << centery
                   << " axes=" << majorAxis << ',' << minorAxis
                   << " aspect=" << aspectRatio
@@ -715,7 +538,7 @@ int fitellipseImpl(double* xpos,
             const double dy = inner.centerY - outer.centerY;
             const double centerDistance = std::hypot(dx, dy);
             const double centerDistanceThreshold = parameters.minCenterDistanceThreshold;
-            const bool centerMatched = !parameters.enableCenterDistance || centerDistance < centerDistanceThreshold;
+            const bool centerMatched = centerDistance < centerDistanceThreshold;
             const bool nested = centerMatched && containsInnerSupport(outer, inner, xpos, ypos);
             if (options.verboseLogs) detailLog << "[ellipse_pair] frame=" << frame_id
                       << " innerContour=" << inner.contourIndex
@@ -758,7 +581,6 @@ int fitellipseImpl(double* xpos,
     std::vector<bool> candidateUsed(candidates.size(), false);
     std::vector<MarkerResult> markerResults;
     markerResults.reserve(candidates.size());
-    int concentricCount = 0;
 
     for (const CandidatePair& pair : candidatePairs) {
         if (candidateUsed[pair.innerCandidateIndex] ||
@@ -787,7 +609,6 @@ int fitellipseImpl(double* xpos,
 
         candidateUsed[pair.innerCandidateIndex] = true;
         candidateUsed[pair.outerCandidateIndex] = true;
-        ++concentricCount;
 
         detailLog << "[ellipse_pair] frame=" << frame_id
                   << " innerContour=" << inner.contourIndex
@@ -798,42 +619,6 @@ int fitellipseImpl(double* xpos,
                   << " outerClosed=" << outer.closed
                   << " fusedCenter=" << result.point.x << ',' << result.point.y
                   << " outputType=CONCENTRIC" << std::endl;
-    }
-
-    // ---------- 10. 未参与配对的合格椭圆直接作为单椭圆输出 ----------
-    int clockwiseSingleCount = 0;
-    int counterClockwiseSingleCount = 0;
-    for (int candidateIndex = 0;
-         candidateIndex < static_cast<int>(candidates.size());
-         ++candidateIndex) {
-        if (candidateUsed[candidateIndex]) {
-            continue;
-        }
-
-        const EllipseCandidate& candidate = candidates[candidateIndex];
-        MarkerResult result;
-        result.point.x = candidate.centerX + roix;
-        result.point.y = candidate.centerY + roiy;
-        result.point.type = candidate.singleMarkerType;
-        // 单圆只读取 single；inner/outer 保持默认 false。
-        result.point.contourClosure.single = candidate.closed;
-        result.candidateIndices = {candidateIndex};
-        result.order = candidate.contourIndex;
-        markerResults.push_back(result);
-        if (result.point.type ==
-            EllipseMarkerType::ClockwiseSingleEllipse) {
-            ++clockwiseSingleCount;
-        } else {
-            ++counterClockwiseSingleCount;
-        }
-
-        detailLog << "[ellipse_pair] frame=" << frame_id
-                  << " contour=" << candidate.contourIndex
-                  << " center=" << result.point.x << ',' << result.point.y
-                  << " outputType="
-                  << ellipseMarkerTypeName(result.point.type)
-                  << " closed=" << candidate.closed
-                  << " reason=UNMATCHED" << std::endl;
     }
 
     // 输出顺序继续以原始轮廓顺序为主，避免配对过程无谓改变后续容器顺序。
@@ -850,18 +635,7 @@ int fitellipseImpl(double* xpos,
         markers.push_back(result.point);
 
         if (options.saveDebugImages) {
-            const bool isConcentric =
-                result.point.type == EllipseMarkerType::ConcentricEllipse;
-            const bool isClockwiseSingle =
-                result.point.type ==
-                EllipseMarkerType::ClockwiseSingleEllipse;
-            const cv::Scalar color =
-                isConcentric
-                    ? cv::Scalar(0, 255, 0)
-                    : isClockwiseSingle
-                        ? cv::Scalar(0, 165, 255)
-                        : cv::Scalar(255, 0, 255);
-
+            const cv::Scalar color(0, 255, 0);
             for (int candidateIndex : result.candidateIndices) {
                 for (const int j : candidates[candidateIndex].supportPointIndices) {
                     const int x = static_cast<int>(xpos[j]) - min_x;
@@ -880,20 +654,9 @@ int fitellipseImpl(double* xpos,
                 static_cast<int>(result.point.y - roiy - min_y);
             if (cx >= 0 && cx < canvas_w &&
                 cy >= 0 && cy < canvas_h) {
-                if (isConcentric) {
-                    cv::circle(contourMask, cv::Point(cx, cy),
-                               3, color, -1);
-                } else {
-                    cv::drawMarker(contourMask, cv::Point(cx, cy), color,
-                                   cv::MARKER_CROSS, 7, 1);
-                }
-
+                cv::circle(contourMask, cv::Point(cx, cy), 3, color, -1);
                 char txt[16];
-                const char* labelPrefix =
-                    isConcentric
-                        ? "D"
-                        : isClockwiseSingle ? "CW" : "CCW";
-                sprintf(txt, "%s%d", labelPrefix, resultIndex + 1);
+                sprintf(txt, "D%d", resultIndex + 1);
                 cv::putText(contourMask, txt,
                             cv::Point(cx + 5, cy - 5),
                             cv::FONT_HERSHEY_SIMPLEX, 0.45, color, 1);
@@ -929,15 +692,7 @@ int fitellipseImpl(double* xpos,
               << " rejectedContours=" << rejectedContours
               << " unknownDirectionRejected="
               << unknownDirectionRejectedContours
-              << " polarDirectionPassed="
-              << polarDirectionPassedContours
-              << " polarDirectionRejected="
-              << polarDirectionRejectedContours
               << " ellipseCandidates=" << candidates.size()
-              << " concentricMarkers=" << concentricCount
-              << " clockwiseSingleMarkers=" << clockwiseSingleCount
-              << " counterClockwiseSingleMarkers="
-              << counterClockwiseSingleCount
               << " markersAdded=" << markerResults.size() << std::endl;
     emitFitTiming(debugWriteMs, debugImageSaved);
 

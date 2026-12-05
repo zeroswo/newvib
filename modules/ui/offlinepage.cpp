@@ -1,6 +1,7 @@
 #include "offlinepage.h"
 #include "algorithmparameterpanel.h"
 #include <QSplitter>
+#include "pagescrollarea.h"
 #include <QTabWidget>
 
 #include "roiimageview.h"
@@ -168,19 +169,9 @@ OfflinePage::OfflinePage(QWidget *parent)
 {
     // OfflinePage 只负责界面：按钮、图片、表格、日志。
     // 真正的离线测量状态放在 OfflineWorkflow 里，避免 UI 代码越来越臃肿。
-    auto *outerLayout = new QVBoxLayout(this);
-    outerLayout->setContentsMargins(0, 0, 0, 0);
-
-    auto *scrollArea = new QScrollArea(this);
-    scrollArea->setWidgetResizable(true);
-    scrollArea->setFrameShape(QFrame::NoFrame);
-    outerLayout->addWidget(scrollArea);
-
-    auto *content = new QWidget(scrollArea);
-    content->setMinimumWidth(0);
-    content->setObjectName("pageSurface");
-
-    auto *rootLayout = new QVBoxLayout(content);
+    auto *scrollArea = new PageScrollArea(this);
+    auto *content = scrollArea->widget();
+    auto *rootLayout = static_cast<QVBoxLayout *>(content->layout());
     rootLayout->setContentsMargins(20, 18, 20, 18);
     rootLayout->setSpacing(16);
 
@@ -230,7 +221,6 @@ OfflinePage::OfflinePage(QWidget *parent)
 
     auto *controlBox = new QGroupBox("数据与流程", content);
     controlBox->setMinimumWidth(180);
-    controlBox->setMaximumWidth(300);
     auto *controlLayout = new QVBoxLayout(controlBox);
     controlLayout->setContentsMargins(16, 20, 16, 16);
     controlLayout->setSpacing(12);
@@ -246,7 +236,7 @@ OfflinePage::OfflinePage(QWidget *parent)
     detectSingleButton_ = new QPushButton("检测单组图片", controlBox);
     detectAllButton_ = new QPushButton("检测全部图片", controlBox);
     detectAllButton_->setObjectName("primaryButton");
-    reconstructButton_ = new QPushButton("计算三维位移", controlBox);
+    reconstructButton_ = new QPushButton("重新计算三维位移", controlBox);
     exportButton_ = new QPushButton("导出报告 CSV", controlBox);
 
     for (QPushButton *button : {loadImagesButton_, selectRoiButton_, detectSingleButton_, detectAllButton_, reconstructButton_, exportButton_}) {
@@ -266,17 +256,14 @@ OfflinePage::OfflinePage(QWidget *parent)
 
     auto *hint = new QLabel(
         "建议流程：选择数据目录和标定参数 -> 加载图片组 -> 选取 ROI -> "
-        "检测图片（先左右空间匹配，再跨帧继承编号）-> 计算相对首见位置的位移 -> "
+        "检测全部图片并查看三维位移（各点首次出现为零点）-> "
         "选择 PCA 振幅或位移分析 -> 导出报告 CSV。",
         controlBox);
     hint->setWordWrap(true);
     hint->setStyleSheet("color: #52606d; line-height: 1.5;");
     controlLayout->addWidget(hint);
 
-    auto* dataScroll = new QScrollArea(contentLayout);
-    dataScroll->setWidgetResizable(true); dataScroll->setFrameShape(QFrame::NoFrame);
-    dataScroll->setWidget(controlBox); dataScroll->setMinimumWidth(200);
-    contentLayout->addWidget(dataScroll);
+    contentLayout->addWidget(controlBox);
 
     auto *imageBox = new QGroupBox("原始图像预览", content);
     auto *imageLayout = new QVBoxLayout(imageBox);
@@ -300,6 +287,8 @@ OfflinePage::OfflinePage(QWidget *parent)
     imageLayout->addWidget(currentImageView_, 1);
 
     auto* measurementViews = new QSplitter(Qt::Vertical, contentLayout);
+    imageBox->setMinimumHeight(400);
+    measurementViews->setChildrenCollapsible(false);
     measurementViews->addWidget(imageBox);
     contentLayout->addWidget(measurementViews);
     parameters_ = new AlgorithmParameterPanel(contentLayout);
@@ -308,7 +297,8 @@ OfflinePage::OfflinePage(QWidget *parent)
     contentLayout->setStretchFactor(0, 0); contentLayout->setStretchFactor(1, 3); contentLayout->setStretchFactor(2, 1);
     contentLayout->setSizes({220, 760, 340});
     auto* reports = new QTabWidget(measurementViews);
-    reports->setMinimumHeight(190);
+    constexpr int defaultReportHeight = 320;
+    reports->setMinimumHeight(defaultReportHeight);
     measurementViews->addWidget(reports);
     measurementViews->setStretchFactor(0, 3); measurementViews->setStretchFactor(1, 2);
     measurementViews->setSizes({440, 250});
@@ -414,8 +404,12 @@ OfflinePage::OfflinePage(QWidget *parent)
     frameDisplacementTable_->horizontalHeader()->setStretchLastSection(true);
     frameDisplacementTable_->verticalHeader()->setVisible(false);
     frameDisplacementTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    frameDisplacementTable_->setMinimumHeight(100);
-    analysisLayout->addWidget(frameDisplacementTable_);
+    constexpr int visibleStepRows = 12;
+    frameDisplacementTable_->setMinimumHeight(
+        frameDisplacementTable_->horizontalHeader()->sizeHint().height()
+        + visibleStepRows * frameDisplacementTable_->verticalHeader()->defaultSectionSize()
+        + 2 * frameDisplacementTable_->frameWidth());
+    analysisLayout->addWidget(frameDisplacementTable_, 1);
     reports->addTab(analysisBox, QStringLiteral("位移分析"));
 
     logBox_ = new QTextEdit(content);
@@ -425,7 +419,11 @@ OfflinePage::OfflinePage(QWidget *parent)
     reports->addTab(logBox_, QStringLiteral("运行日志"));
 
 
-    scrollArea->setWidget(content);
+    connect(reports, &QTabWidget::currentChanged, this, [reports, analysisBox, defaultReportHeight](int) {
+        // Let the analysis tab use its content minimum, including the rows and summary.
+        reports->setMinimumHeight(reports->currentWidget() == analysisBox ? 0 : defaultReportHeight);
+    });
+    scrollArea->setWorkspace(contentLayout, {0, 0, 440});
     workflow_.setAlgorithmSettings(parameters_->settings());
     connect(parameters_, &AlgorithmParameterPanel::settingsApplied, this, [this] {
         const auto result = workflow_.setAlgorithmSettings(parameters_->settings());

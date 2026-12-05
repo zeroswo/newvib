@@ -13,6 +13,7 @@
 #include <QGroupBox>
 #include <QHideEvent>
 #include <QSplitter>
+#include "pagescrollarea.h"
 #include <QTabWidget>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -181,7 +182,8 @@ OnlinePage::OnlinePage(QWidget *parent)
     , workflow_(new OnlineWorkflow(this))
 {
     setObjectName("onlinePage");
-    auto* rootLayout = new QVBoxLayout(this);
+    auto* scrollArea = new PageScrollArea(this);
+    auto* rootLayout = static_cast<QVBoxLayout*>(scrollArea->widget()->layout());
     rootLayout->setContentsMargins(20, 18, 20, 18);
     auto* toolbar = new QHBoxLayout;
     auto* title = new QLabel(QStringLiteral("在线测量"), this);
@@ -199,12 +201,8 @@ OnlinePage::OnlinePage(QWidget *parent)
     makePreview(QStringLiteral("右相机实时画面"), rightPreviewView_);
     auto* controls = new QTabWidget(workspace);
     controls->setMinimumWidth(510);
-    auto addPanel = [controls](QWidget* panel, const QString& title) {
-        auto* scroll = new QScrollArea(controls); scroll->setWidgetResizable(true); scroll->setFrameShape(QFrame::NoFrame);
-        panel->setMinimumWidth(0); scroll->setWidget(panel); controls->addTab(scroll, title);
-    };
-    addPanel(createCameraLensPanel(controls), QStringLiteral("相机与镜头"));
-    addPanel(createSerialControlPanel(controls), QStringLiteral("云台与同步器"));
+    controls->addTab(createCameraLensPanel(controls), QStringLiteral("相机与镜头"));
+    controls->addTab(createSerialControlPanel(controls), QStringLiteral("云台与同步器"));
     startCaptureButton_->setObjectName("primaryButton");
     toolbar->addWidget(startCaptureButton_); toolbar->addWidget(stopCaptureButton_);
     workspace->addWidget(previewSplitter_); workspace->addWidget(controls);
@@ -213,6 +211,7 @@ OnlinePage::OnlinePage(QWidget *parent)
     rootLayout->addWidget(flowHintLabel_);
     statusLabel_ = new QLabel(QStringLiteral("状态：请扫描并连接相机。"), this);
     statusLabel_->setWordWrap(true); rootLayout->addWidget(statusLabel_);
+    scrollArea->setWorkspace(workspace, {480, 0});
 
     connect(workflow_, &OnlineWorkflow::gimbalConnectionChanged,
             this, &OnlinePage::updateGimbalConnectionUi);
@@ -1462,7 +1461,7 @@ void OnlinePage::hideEvent(QHideEvent* event)
 void OnlinePage::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
-    if (previewSplitter_) previewSplitter_->setOrientation(width() >= 1650 ? Qt::Horizontal : Qt::Vertical);
+    if (previewSplitter_) previewSplitter_->setOrientation(width() >= 800 ? Qt::Horizontal : Qt::Vertical);
 }
 
 void OnlinePage::showPendingMessage(const QString &message)

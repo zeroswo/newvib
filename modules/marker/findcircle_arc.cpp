@@ -194,7 +194,7 @@ ArcTurnStats calculateOpenArcTurnStats(const std::vector<cv::Point2d>& points,
         std::abs(stats.signedAngle) <= kNumericalTolerance.genericZeroEpsilon)
         return stats;
     stats.consistency = std::clamp(std::abs(stats.signedAngle) / stats.absoluteAngle, 0.0, 1.0);
-    if (!parameters.enableTurnConsistency || stats.consistency >= parameters.minTurnConsistency)
+    if (stats.consistency >= parameters.minTurnConsistency)
         stats.statisticalDirection = stats.signedAngle > 0.0
             ? ArcDirection::Clockwise : ArcDirection::CounterClockwise;
     return stats;
@@ -428,7 +428,7 @@ struct ArcBounds {
 };
 
 // Each AABB is indexed in every covered cell. Centroid/endpoint indexing alone
-// would miss long arcs. Oversized queries and disabled radius limits fall back
+// would miss long arcs. Oversized queries fall back
 // to the full set; the grid must never introduce a new geometric restriction.
 class ArcSpatialGrid {
     struct Cell {
@@ -443,7 +443,7 @@ class ArcSpatialGrid {
     };
 public:
     ArcSpatialGrid(size_t count, double distance)
-        : distance_(distance), cellSize_(std::isfinite(distance) ? distance / 2.0 : 1.0),
+        : cellSize_(distance / 2.0),
           occupied_(count), overflow_(count, false), seen_(count, 0) {}
 
     void erase(int id) {
@@ -463,7 +463,7 @@ public:
     std::vector<int> query(const ArcBounds& bounds, double padding) {
         std::vector<Cell> region;
         std::vector<int> result;
-        if (!std::isfinite(distance_) || !cells(bounds, padding, region)) {
+        if (!cells(bounds, padding, region)) {
             for (int i = 0; i < static_cast<int>(occupied_.size()); ++i) result.push_back(i);
             return result;
         }
@@ -482,7 +482,6 @@ public:
     }
 private:
     bool cells(const ArcBounds& b, double padding, std::vector<Cell>& result) const {
-        if (!std::isfinite(distance_)) return false;
         const double x0 = std::floor((b.minX - padding) / cellSize_);
         const double x1 = std::floor((b.maxX + padding) / cellSize_);
         const double y0 = std::floor((b.minY - padding) / cellSize_);
@@ -498,7 +497,7 @@ private:
                 result.push_back({x, y});
         return true;
     }
-    double distance_, cellSize_;
+    double cellSize_;
     std::unordered_map<Cell, std::vector<int>, Hash> buckets_;
     std::vector<std::vector<Cell>> occupied_;
     std::vector<bool> overflow_;
@@ -515,8 +514,7 @@ void reconnectArcContours(std::vector<ArcContour>& arcs,
     std::string parameterError;
     if (!validateFindCircleParameters(options.parameters, &parameterError))
         throw std::invalid_argument(parameterError);
-    const double distance = options.parameters.enableMaxSemiAxis
-        ? 2.0 * options.parameters.maxSemiAxis : std::numeric_limits<double>::infinity();
+    const double distance = 2.0 * options.parameters.maxSemiAxis;
     ArcSpatialGrid grid(arcs.size(), distance);
     std::vector<ArcBounds> bounds;
     std::vector<cv::Point2d> points;
@@ -541,9 +539,8 @@ void reconnectArcContours(std::vector<ArcContour>& arcs,
     }
     // Conservative padding protects the unchanged GPU distance gate at floating
     // point boundaries. The GPU remains authoritative for final acceptance.
-    const double padding = std::isfinite(distance)
-        ? distance + 32.0 * std::numeric_limits<double>::epsilon()
-            * (std::max)(coordinateScale, distance) : distance;
+    const double padding = distance + 32.0 * std::numeric_limits<double>::epsilon()
+            * (std::max)(coordinateScale, distance);
     thread_local GpuArcWorkspace workspace;
     const auto setupStart = FindCircleClock::now();
     if (arcs.size() > 1) workspace.beginFrame(points, descriptors);
@@ -723,7 +720,7 @@ ArcProcessingStats processArcContours(double* xpos,
     // 阶段3：在约束下搜索候选，联合Kasa与整组RMS合格即合并，再继续搜索。
     // 合并组按拟合圆心极角整理点序，原始测量坐标不变。
     const auto reconnectStart = FindCircleClock::now();
-    if (options.parameters.enableArcReconnect) reconnectArcContours(arcs, options);
+    reconnectArcContours(arcs, options);
     result.reconnectMs = elapsedMilliseconds(reconnectStart,
                                              FindCircleClock::now());
 

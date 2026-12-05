@@ -64,17 +64,11 @@ AlgorithmParameterPanel::AlgorithmParameterPanel(QWidget* parent) : QWidget(pare
     addField("template.minimumPeakGap", QStringLiteral("模板定位"), QStringLiteral("主次峰最小差值"), 0, 2, .01, false, {},
         [](const AlgorithmSettings& s) { return s.templateMatching.minimumPeakGap; },
         [](AlgorithmSettings& s, double v) { s.templateMatching.minimumPeakGap = v; }, "template.enableMinimumPeakGap");
-#define FC_SWITCH(name, initial, group, label) \
-    addSwitch(QStringLiteral("detection." #name), QString::fromUtf8(group), QString::fromUtf8(label), \
-              [](const AlgorithmSettings& s) { return s.detection.name; }, \
-              [](AlgorithmSettings& s, bool v) { s.detection.name = v; });
-#include "findcircleswitches.inc"
-#undef FC_SWITCH
-#define FC_PARAMETER(type, name, initial, minimum, maximum, step, group, label, unit, control) \
+#define FC_PARAMETER(type, name, initial, minimum, maximum, step, group, label, unit) \
     addField(QStringLiteral("detection." #name), QString::fromUtf8(group), QString::fromUtf8(label), \
              minimum, maximum, step, std::is_integral<type>::value, QString::fromUtf8(unit), \
              [](const AlgorithmSettings& s) { return double(s.detection.name); }, \
-             [](AlgorithmSettings& s, double v) { s.detection.name = static_cast<type>(v); }, QStringLiteral("detection." #control));
+             [](AlgorithmSettings& s, double v) { s.detection.name = static_cast<type>(v); });
 #include "findcircleparameters.inc"
 #undef FC_PARAMETER
     for (bool temporal : {false, true}) {
@@ -215,14 +209,14 @@ void AlgorithmParameterPanel::buildFlowOverview()
         stage(QStringLiteral("图像、标定与 ROI"), {}, QStringLiteral("离线流程加载左右图像与双目标定，框选左 ROI；右 ROI 可手动指定或通过模板定位。开发者页可独立运行单图检测、双图匹配和模板定位。"));
         stage(QStringLiteral("右图模板定位"), QStringLiteral("模板定位"), QStringLiteral("未指定右 ROI 时，以左 ROI 为模板搜索右图；可按相关得分和主次峰差值过滤定位结果。"));
     }
-    stage(QStringLiteral("高斯平滑"), QStringLiteral("平滑预处理"), QStringLiteral("灰度图按 σ 和尾部衰减量平滑；关闭平滑后直接计算原图梯度。"));
+    stage(QStringLiteral("高斯平滑"), QStringLiteral("平滑预处理"), QStringLiteral("灰度图按 σ 和尾部衰减量平滑；σ 为零时直接计算原图梯度。"));
     stage(QStringLiteral("亚像素边缘与轮廓"), QStringLiteral("边缘与轮廓"), QStringLiteral("计算梯度和亚像素边缘点 → 连链、裁剪及互反连接清理 → 双阈值滞后筛选 → 按点数导出轮廓及闭合状态。"));
     stage(QStringLiteral("短弧初筛与目标尺寸"), QStringLiteral("目标尺寸约束"), QStringLiteral("分类前按最小半轴估算 30° 短弧点数下限。半轴约束同时用于重连圆半径、搜索范围和最终椭圆尺寸验收。"));
     stage(QStringLiteral("顺逆方向分类"), QStringLiteral("弧段方向"), QStringLiteral("闭合轮廓按有向面积判断方向；开放弧按窗口累计转角和转向一致性分类，保留顺时针、逆时针或未知方向。"));
-    stage(QStringLiteral("碎弧重连"), QStringLiteral("弧段重连"), QStringLiteral("搜索可兼容的开放弧，联合 Kasa 拟合并按 RMS 验收；合并后按圆心极角整理点序。关闭时直接使用原弧段。"));
-    stage(QStringLiteral("方向预筛与椭圆初拟合"), QStringLiteral("椭圆拟合"), QStringLiteral("拒绝未知方向，按开关检查重心极角方向；最小二乘求解二次曲线，判别式 Δ=B²−4AC<0 时为椭圆类型。保留最少点数、有限值和非零分母保护。"));
-    stage(QStringLiteral("内点迭代重拟合"), QStringLiteral("内点迭代拟合"), QStringLiteral("根据 Sampson 残差的中位数与 MAD 选择内点并重新拟合，直至稳定或达到轮数。关闭后保留初拟合；最终仍按已启用的尺寸和轴比约束验收。"));
-    stage(QStringLiteral("同心配对与中心融合"), QStringLiteral("同心配对与中心融合"), QStringLiteral("枚举顺时针内圈与逆时针外圈，按圆心距离筛选并互斥配对；按支撑点数及可选残差权重融合中心，输出顺时针单椭圆、逆时针单椭圆和同心椭圆三类点。"));
+    stage(QStringLiteral("碎弧重连"), QStringLiteral("弧段重连"), QStringLiteral("搜索可兼容的开放弧，联合 Kasa 拟合并按 RMS 验收；合并后按圆心极角整理点序。"));
+    stage(QStringLiteral("椭圆初拟合"), QStringLiteral("椭圆拟合"), QStringLiteral("拒绝未知方向，沿用弧段分类的绕向；最小二乘求解二次曲线，判别式 Δ=B²−4AC<0 时为椭圆类型。保留最少点数、有限值和非零分母保护。"));
+    stage(QStringLiteral("内点迭代重拟合"), QStringLiteral("内点迭代拟合"), QStringLiteral("根据 Sampson 残差的中位数与 MAD 选择内点并重新拟合，直至稳定或达到轮数。所有点已满足残差下限时直接采用本轮拟合，最终按尺寸和轴比验收。"));
+    stage(QStringLiteral("同心配对与中心融合"), QStringLiteral("同心配对与中心融合"), QStringLiteral("枚举顺时针内圈与逆时针外圈，按圆心距离与内外包含关系筛选并互斥配对；按支撑点数与残差权重融合中心，仅输出通过配对的白心黑环中心。"));
     stage(QStringLiteral("左右空间匹配与三角化"), QStringLiteral("空间匹配"), QStringLiteral("去畸变并构建对称 k 近邻描述。用标定极线排除不合格候选，再计算类型、邻距、角度和三角化重投影代价，最后用带未匹配选项的 Hungarian 做一一分配。"));
     if (roiStagesOnly_) {
         stage(QStringLiteral("建立与传播自动 ROI"), {}, QStringLiteral("左右非空点集全部一一匹配后，按点集范围及留白建立 ROI，并使用逐挡实测内参传播到后续评价。自动 ROI 总开关位于成像优化的“自动 ROI 适应”阶段。"));
@@ -348,7 +342,7 @@ void AlgorithmParameterPanel::synchronizeSettings(const AlgorithmSettings& setti
 }
 QJsonObject AlgorithmParameterPanel::encode(const AlgorithmSettings& settings) const
 {
-    QJsonObject object{{"schemaVersion", 2}};
+    QJsonObject object{{"schemaVersion", 3}};
     for (const auto& b : bindings_) object.insert(b.key, b.get(settings));
     for (const auto& b : switches_) object.insert(b.key, b.get(settings));
     return object;
@@ -356,7 +350,7 @@ QJsonObject AlgorithmParameterPanel::encode(const AlgorithmSettings& settings) c
 bool AlgorithmParameterPanel::decode(const QJsonObject& object, AlgorithmSettings* settings, QString* error) const
 {
     const double version = object.value("schemaVersion").toDouble(-1);
-    if (version != 1 && version != 2) { *error = QStringLiteral("不支持的参数文件版本"); return false; }
+    if (version != 1 && version != 2 && version != 3) { *error = QStringLiteral("不支持的参数文件版本"); return false; }
     AlgorithmSettings candidate;
     for (const auto& b : bindings_) {
         const auto value = object.value(b.key);

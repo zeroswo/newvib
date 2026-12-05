@@ -17,8 +17,21 @@
 
 ## 快速开始
 
+本机 VS Code 可直接打开 [newvib.code-workspace](newvib.code-workspace)，按 Ctrl+Shift+B 构建，F5 调试。
+
 在 Windows x64 上用 Qt Creator 打开根目录的 `CMakeLists.txt`，选择 Qt 5 / MSVC x64 套件，构建并运行 `vibration`。完整依赖和本机脚本见 [构建与运行](docs/工程说明.md#构建与运行)。
 
 跑离线样例时，选择含 `L`、`R` 的数据根目录，加载标定后框选左右 ROI。工作区 `pictest` 的标定与复现坐标见 [离线测量](docs/工程说明.md#离线测量)。
 
-代码入口在 `app/`，核心模块在 `modules/`，回归脚本在 `tests/`。 [Git 远端](https://github.com/zeroswo/newvib)
+## 目录
+
+| 路径 | 内容 |
+| --- | --- |
+| [app/](app/) | 桌面程序入口 |
+| [modules/](modules/) | 设备控制、标志点检测、测量流程和界面 |
+| [tests/](tests/) | 成像优化、位移分析和弧段重连的回归用例与运行脚本 |
+| [docs/](docs/) | 工程操作、算法说明和面试问答 |
+| `pictest/` | 本机离线样例，含左右图像和标定文件，由 Git 忽略 |
+| `build/` | 构建和测试脚本按需创建的输出目录 |
+
+[Git 远端](https://github.com/zeroswo/newvib)

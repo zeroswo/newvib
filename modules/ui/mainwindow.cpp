@@ -28,18 +28,6 @@ void MainWindow::buildUi()
 {
     setWindowTitle("电站智能巡检视觉测振系统");
 
-    // 防止窗口被缩得太小，导致按钮、图片区和结果表互相挤压。
-    setMinimumSize(1180, 720);
-
-    // 针对 2560x1440 屏幕给一个更大的默认窗口尺寸。
-    const QScreen *screen = QApplication::primaryScreen();
-    const QRect availableGeometry = screen ? screen->availableGeometry() : QRect(0, 0, 1600, 900);
-    if (availableGeometry.width() >= 2400 && availableGeometry.height() >= 1300) {
-        resize(2100, 1180);
-    } else {
-        resize(qMin(1600, availableGeometry.width()), qMin(940, availableGeometry.height()));
-    }
-
     auto *root = new QWidget(this);
 
     // 主窗口最外层是水平布局：左侧导航栏 + 右侧页面区。
@@ -73,13 +61,19 @@ void MainWindow::buildUi()
     statusBar()->showMessage("就绪");
 
     switchPage(1);
+
+    // Qt reports available geometry in logical pixels at the monitor's scale.
+    const QSize available = screen()->availableGeometry().size();
+    resize(QSize(2100, 1180).boundedTo(available * 0.90));
+    if (available.width() < 1800 || available.height() < 1000)
+        setWindowState(windowState() | Qt::WindowMaximized);
 }
 
 QWidget *MainWindow::createNavigationPanel()
 {
     auto *panel = new QFrame(this);
     panel->setObjectName("navigationPanel");
-    panel->setFixedWidth(196);
+    panel->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
 
     auto *layout = new QVBoxLayout(panel);
     layout->setContentsMargins(16, 24, 16, 20);

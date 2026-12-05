@@ -452,10 +452,10 @@ std::vector<GpuArcFit> GpuArcWorkspace::fitCandidates(
     arc_reconnect_cuda::fitCandidates<<<blocksFor(candidates.size()), kArcReconnectThreads, 0, w.stream>>>(
         w.points.get(), w.segments.get(), w.groups.get(), w.next.get(), w.moments.get(),
         source, w.candidates.get(), static_cast<int>(candidates.size()), w.fits.get(),
-        parameters.enableMaxSemiAxis ? 2.0 * parameters.maxSemiAxis : std::numeric_limits<double>::infinity(),
+        2.0 * parameters.maxSemiAxis,
         parameters.reconnectMaxRms,
-        parameters.enableMinSemiAxis ? parameters.minSemiAxis : 0.0,
-        parameters.enableMaxSemiAxis ? parameters.maxSemiAxis : std::numeric_limits<double>::infinity());
+        parameters.minSemiAxis,
+        parameters.maxSemiAxis);
     checked(cudaGetLastError(), "candidate fit launch");
     checked(cudaMemcpyAsync(result.data(), w.fits.get(), result.size() * sizeof(GpuArcFit),
                             cudaMemcpyDeviceToHost, w.stream), "copy candidate fits");
@@ -1020,8 +1020,8 @@ void list_chained_edge_points(double** x, double** y, int* N, int** curve_limits
 
         const int chainPointCount = static_cast<int>(chainIndices.size());
         if (malformedCycle ||
-            (parameters.enableMinContourPoints && chainPointCount < parameters.minExportedContourPoints) ||
-            (parameters.enableMaxContourPoints && chainPointCount > parameters.maxExportedContourPoints)) {
+            chainPointCount < parameters.minExportedContourPoints ||
+            chainPointCount > parameters.maxExportedContourPoints) {
             continue;
         }
 
@@ -1066,8 +1066,6 @@ void devernayImpl(double** x, double** y, int* N, int** curve_limits,
     double exportMs = 0.0;
     double cleanupMs = 0.0;
 
-    if (!options.parameters.enableGaussianSmoothing) sigma = 0.0;
-    if (!options.parameters.enableEdgeThresholds) th_high = th_low = 0.0;
     if (th_high < th_low) {
         std::swap(th_high, th_low);
     }

@@ -2,6 +2,7 @@
 
 #include "algorithmparameterpanel.h"
 #include <QSplitter>
+#include "pagescrollarea.h"
 #include <QTabWidget>
 #include "cameracontroller.h"
 #include "findcircle.h"
@@ -199,6 +200,24 @@ QPixmap createMatchedMarkerPixmap(const cv::Mat &grayImage,
     return QPixmap::fromImage(image.copy());
 }
 
+QPixmap createConcentricMarkerPixmap(const cv::Mat &grayImage,
+                                      const std::vector<cv::Point2d> &centers)
+{
+    cv::Mat rgb;
+    cv::cvtColor(grayImage, rgb, cv::COLOR_GRAY2RGB);
+    const int radius = std::max(7, std::min(grayImage.cols, grayImage.rows) / 100);
+    for (const cv::Point2d &point : centers) {
+        const cv::Point center(cvRound(point.x), cvRound(point.y));
+        cv::circle(rgb, center, radius, cv::Scalar(60, 220, 110), 3, cv::LINE_AA);
+        cv::drawMarker(rgb, center, cv::Scalar(60, 220, 110), cv::MARKER_CROSS,
+                       radius, 2, cv::LINE_AA);
+    }
+
+    const QImage image(rgb.data, rgb.cols, rgb.rows, static_cast<int>(rgb.step),
+                       QImage::Format_RGB888);
+    return QPixmap::fromImage(image.copy());
+}
+
 } // namespace
 
 DeveloperPage::DeveloperPage(QWidget *parent)
@@ -207,19 +226,9 @@ DeveloperPage::DeveloperPage(QWidget *parent)
 {
     // 开发者测试页是给你自己验证算法模块用的。
     // 所以这里保留操作入口、图像预览和状态文字，不再放一堆暂时不能点击的旧按钮。
-    auto *outerLayout = new QVBoxLayout(this);
-    outerLayout->setContentsMargins(0, 0, 0, 0);
-
-    auto *scrollArea = new QScrollArea(this);
-    scrollArea->setWidgetResizable(true);
-    scrollArea->setFrameShape(QFrame::NoFrame);
-    outerLayout->addWidget(scrollArea);
-
-    auto *content = new QWidget(scrollArea);
-    content->setMinimumWidth(0);
-    content->setObjectName("pageSurface");
-
-    auto *rootLayout = new QVBoxLayout(content);
+    auto *scrollArea = new PageScrollArea(this);
+    auto *content = scrollArea->widget();
+    auto *rootLayout = static_cast<QVBoxLayout *>(content->layout());
     rootLayout->setContentsMargins(20, 18, 20, 18);
     rootLayout->setSpacing(18);
 
@@ -233,10 +242,6 @@ DeveloperPage::DeveloperPage(QWidget *parent)
     workspace->addWidget(experiments); workspace->addWidget(parameters_);
     workspace->setStretchFactor(0, 3); workspace->setStretchFactor(1, 1); workspace->setSizes({1000, 340});
     rootLayout->addWidget(workspace, 1);
-    auto addExperiment = [experiments](QWidget* widget, const QString& title) {
-        auto* scroll = new QScrollArea(experiments); scroll->setWidgetResizable(true); scroll->setFrameShape(QFrame::NoFrame);
-        scroll->setWidget(widget); experiments->addTab(scroll, title);
-    };
 
 
     auto *cameraBox = new QGroupBox("单相机回调内存取图测试", content);
@@ -378,7 +383,7 @@ DeveloperPage::DeveloperPage(QWidget *parent)
     cameraStatusLabel_->setWordWrap(true);
     cameraLayout->addWidget(cameraSaveInfoLabel_);
     cameraLayout->addWidget(cameraStatusLabel_);
-    addExperiment(cameraBox, QStringLiteral("相机测试"));
+    experiments->addTab(cameraBox, QStringLiteral("相机测试"));
 
 
     // 单图轮廓测试与双图匹配解决的是两个不同问题，必须同时保留：
@@ -421,7 +426,7 @@ DeveloperPage::DeveloperPage(QWidget *parent)
         1);
     contourGrid->addWidget(finalChainPreview_, 3, 0);
     contourGrid->addWidget(arcClassificationPreview_, 3, 1);
-    contourGrid->addWidget(new QLabel("5. 椭圆拟合与三类标志点结果", contourBox),
+    contourGrid->addWidget(new QLabel("5. 白心黑环测点（同心双圈）", contourBox),
                            4, 0, 1, 2);
     contourGrid->addWidget(fitEllipsePreview_, 5, 0, 1, 2);
     contourLayout->addLayout(contourGrid);
@@ -429,7 +434,7 @@ DeveloperPage::DeveloperPage(QWidget *parent)
     contourStatusLabel_ = new QLabel("状态：请选择一张图片。", contourBox);
     contourStatusLabel_->setWordWrap(true);
     contourLayout->addWidget(contourStatusLabel_);
-    addExperiment(contourBox, QStringLiteral("轮廓检测"));
+    experiments->addTab(contourBox, QStringLiteral("轮廓检测"));
 
     auto *markerBox = new QGroupBox("双图标志点匹配测试", content);
     auto *markerLayout = new QVBoxLayout(markerBox);
@@ -501,7 +506,7 @@ DeveloperPage::DeveloperPage(QWidget *parent)
     markerStatusLabel_ = new QLabel("状态：请选择两张图片和匹配模式。", markerBox);
     markerStatusLabel_->setWordWrap(true);
     markerLayout->addWidget(markerStatusLabel_);
-    addExperiment(markerBox, QStringLiteral("标志点匹配"));
+    experiments->addTab(markerBox, QStringLiteral("标志点匹配"));
 
     auto *templateBox = new QGroupBox("双图模板匹配测试", content);
     auto *templateLayout = new QVBoxLayout(templateBox);
@@ -551,10 +556,9 @@ DeveloperPage::DeveloperPage(QWidget *parent)
     templateStatusLabel_ = new QLabel("状态：请选择 A 图和 B 图，然后在 A 图上拖出 ROI。", templateBox);
     templateStatusLabel_->setWordWrap(true);
     templateLayout->addWidget(templateStatusLabel_);
-    addExperiment(templateBox, QStringLiteral("模板匹配"));
+    experiments->addTab(templateBox, QStringLiteral("模板匹配"));
 
-    rootLayout->addStretch();
-    scrollArea->setWidget(content);
+    scrollArea->setWorkspace(workspace, {0, 440});
 
     connect(chooseContourButton, &QPushButton::clicked,
             this, &DeveloperPage::chooseContourImage);
@@ -1179,11 +1183,9 @@ void DeveloperPage::runContourDetection()
         return;
     }
 
-    // findcircle_test 会运行完整识别链，并把五个关键阶段写入 debug_* 目录。
-    // 页面不复制算法，只读取这次运行后各目录中最新的图，保证开发者看到的
-    // 中间结果与离线流程调用的同一套 findcircle 实现一致。
+    // 原始拟合诊断仍写入 debug_cpufit。最终预览只标记已配对的黑环中心。
     std::vector<Point2D> markers;
-    const int count = findcircle_test(image, parameters_->settings().detection, markers);
+    findcircle_test(image, parameters_->settings().detection, markers);
 
     setPreviewImage(
         edgePointsPreview_,
@@ -1198,34 +1200,14 @@ void DeveloperPage::runContourDetection()
         arcClassificationPreview_,
         latestDebugImage(
             "debug_arc_classification", {"arc_classification_*.png"}));
-    setPreviewImage(
-        fitEllipsePreview_,
-        latestDebugImage("debug_cpufit", {"contour_cpufit_*.png"}));
-
-    int clockwiseCount = 0;
-    int counterClockwiseCount = 0;
-    int concentricCount = 0;
+    std::vector<cv::Point2d> concentricCenters;
     for (const Point2D& marker : markers) {
-        switch (marker.type) {
-        case EllipseMarkerType::ClockwiseSingleEllipse:
-            ++clockwiseCount;
-            break;
-        case EllipseMarkerType::CounterClockwiseSingleEllipse:
-            ++counterClockwiseCount;
-            break;
-        case EllipseMarkerType::ConcentricEllipse:
-            ++concentricCount;
-            break;
-        }
+        concentricCenters.emplace_back(marker.x, marker.y);
     }
 
+    setPreviewPixmap(fitEllipsePreview_, createConcentricMarkerPixmap(image, concentricCenters));
     contourStatusLabel_->setText(
-        QString("状态：识别完成，共 %1 个标志点；顺弧单圆 %2、"
-                "逆弧单圆 %3、同心圆 %4。五幅图可点击放大。")
-            .arg(count)
-            .arg(clockwiseCount)
-            .arg(counterClockwiseCount)
-            .arg(concentricCount));
+        QString("状态：识别到 %1 个白心黑环测点。").arg(static_cast<int>(concentricCenters.size())));
 }
 
 void DeveloperPage::chooseMarkerSourceImage()

@@ -10,11 +10,13 @@
 #include <QResizeEvent>
 #include <QShowEvent>
 #include <QSplitter>
+#include "pagescrollarea.h"
 #include <QVBoxLayout>
 ImagingOptimizationPage::ImagingOptimizationPage(QWidget* parent) : QWidget(parent) {
     setObjectName("imagingOptimizationPage");
     for (auto& camera : cameras_) camera = new CameraController(this);
-    auto* layout = new QVBoxLayout(this); layout->setContentsMargins(20, 18, 20, 18); layout->setSpacing(12);
+    auto* scrollArea = new PageScrollArea(this);
+    auto* layout = static_cast<QVBoxLayout*>(scrollArea->widget()->layout()); layout->setContentsMargins(20, 18, 20, 18); layout->setSpacing(12);
     auto* title = new QLabel(QStringLiteral("成像优化模块"), this); title->setObjectName("pageTitle");
     auto* toolbar = new QHBoxLayout;
     auto* start = new QPushButton(QStringLiteral("开始优化"), this); start->setObjectName("primaryButton"); start->setEnabled(false);
@@ -32,7 +34,7 @@ ImagingOptimizationPage::ImagingOptimizationPage(QWidget* parent) : QWidget(pare
     result_ = new QLabel(QStringLiteral("优化结果：尚未运行"), view); result_->setWordWrap(true); result_->setObjectName("resultSummary"); vl->addWidget(result_);
     optimization_ = new ImagingOptimizationWidget(cameras_[0], cameras_[1], splitter); optimization_->setMinimumWidth(360);
     splitter->addWidget(view); splitter->addWidget(optimization_); splitter->setStretchFactor(0, 3); splitter->setStretchFactor(1, 2); splitter->setSizes({760, 440}); layout->addWidget(splitter, 1);
-    status_ = new QLabel(QStringLiteral("请在右侧“连接设备与取帧”中连接设备。"), this); status_->setWordWrap(true); layout->addWidget(status_);
+    status_ = new QLabel(QStringLiteral("请在“连接设备与取帧”中连接设备。"), this); status_->setWordWrap(true); layout->addWidget(status_);
     auto* controls = new QWidget; auto* cl = new QVBoxLayout(controls); cl->setContentsMargins(0, 0, 0, 0); cl->setSpacing(12);
     scan_ = new QPushButton(QStringLiteral("扫描相机"), controls); cl->addWidget(scan_); connect(scan_, &QPushButton::clicked, this, &ImagingOptimizationPage::scanCameras);
     for (int side = 0; side < 2; ++side) {
@@ -52,6 +54,7 @@ ImagingOptimizationPage::ImagingOptimizationPage(QWidget* parent) : QWidget(pare
         });
     }
     optimization_->setCameraControls(controls);
+    scrollArea->setWorkspace(splitter, {440, 600});
     connect(start, &QPushButton::clicked, optimization_, &ImagingOptimizationWidget::startOptimization); connect(stop, &QPushButton::clicked, optimization_, &ImagingOptimizationWidget::stopOptimization);
     connect(optimization_, &ImagingOptimizationWidget::availabilityChanged, start, &QPushButton::setEnabled); connect(optimization_, &ImagingOptimizationWidget::runningChanged, stop, &QPushButton::setEnabled);
     connect(optimization_, &ImagingOptimizationWidget::runningChanged, this, [this](bool running) {
@@ -66,9 +69,9 @@ void ImagingOptimizationPage::releaseDevices() { optimization_->stopTestAndWait(
 void ImagingOptimizationPage::hideEvent(QHideEvent* event) { if (!event->spontaneous()) { releaseDevices(); status_->setText(QStringLiteral("已离开成像优化模块，设备已释放。")); } QWidget::hideEvent(event); }
 void ImagingOptimizationPage::showEvent(QShowEvent* event) {
     QWidget::showEvent(event);
-    if (!cameras_[0]->isOpen() && !cameras_[1]->isOpen()) status_->setText(QStringLiteral("请在右侧“连接设备与取帧”中连接设备。"));
+    if (!cameras_[0]->isOpen() && !cameras_[1]->isOpen()) status_->setText(QStringLiteral("请在“连接设备与取帧”中连接设备。"));
 }
-void ImagingOptimizationPage::resizeEvent(QResizeEvent* event) { QWidget::resizeEvent(event); previewSplitter_->setOrientation(width() >= 1400 ? Qt::Horizontal : Qt::Vertical); }
+void ImagingOptimizationPage::resizeEvent(QResizeEvent* event) { QWidget::resizeEvent(event); previewSplitter_->setOrientation(width() >= 800 ? Qt::Horizontal : Qt::Vertical); }
 void ImagingOptimizationPage::scanCameras() {
     QString error; const auto devices = cameras_[0]->scanDevices(1000, &error);
     for (int s = 0; s < 2; ++s) { const auto old = cameras_[s]->isOpen() ? cameras_[s]->serialNumber() : selectors_[s]->currentData().toString(); selectors_[s]->clear(); for (const auto& d : devices) selectors_[s]->addItem(d.displayName, d.serialNumber); const int index = selectors_[s]->findData(old); selectors_[s]->setCurrentIndex(index >= 0 ? index : qMin(s, devices.size() - 1)); }

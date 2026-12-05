@@ -21,7 +21,15 @@ marker_displacements*.csv
 .DS_Store
 Thumbs.db
 .idea/
-.vscode/
+/.vscode/*
+!/.vscode/build-debug.cmd
+!/.vscode/cmake-kits.json
+!/.vscode/configure-debug.cmd
+!/.vscode/msvc-qt-env.cmd
+!/.vscode/extensions.json
+!/.vscode/launch.json
+!/.vscode/settings.json
+!/.vscode/tasks.json
 
 # The original build uses the 64-bit Galaxy import library only.
 /modules/camera/lib/x86/

@@ -224,8 +224,7 @@ WorkflowResult OfflineWorkflow::detectCurrentPair()
     }
 
     matchedFrames_.append(frame);
-    rebuildFlattenedPointLists();
-    return detection;
+    return finishDetection(detection.message);
 }
 
 WorkflowResult OfflineWorkflow::detectAllPairs()
@@ -267,7 +266,6 @@ WorkflowResult OfflineWorkflow::detectAllPairs()
         rawPairCount += frame.leftPoints.size();
         matchedFrames_.append(frame);
     }
-    rebuildFlattenedPointLists();
     if (matchedFrames_.isEmpty()) {
         return {false, "批量检测失败：没有任何帧得到有效的左右空间匹配。"};
     }
@@ -284,7 +282,14 @@ WorkflowResult OfflineWorkflow::detectAllPairs()
             message += QString("；另有 %1 帧失败").arg(failures.size() - 3);
         }
     }
-    return {true, message};
+    return finishDetection(message);
+}
+
+WorkflowResult OfflineWorkflow::finishDetection(const QString& detectionMessage)
+{
+    rebuildFlattenedPointLists();
+    const auto displacement = reconstructDisplacement();
+    return {displacement.ok, detectionMessage + "\n" + displacement.message};
 }
 
 WorkflowResult OfflineWorkflow::reconstructDisplacement()

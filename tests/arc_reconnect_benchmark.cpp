@@ -97,16 +97,10 @@ void fixtures(std::ostream& snapshot)
         arc(60, 60, 20, pi / 2, -pi / 2), arc(180, 60, 20, 0, 2 * pi, true),
         arc(240, 60, 20, 0, pi / 2), arc(240, 60, 20, pi, pi / 2)};
     synthetic("directions_closed_and_cell_boundaries", mixed, p, snapshot);
-    p.enableMaxSemiAxis = false;
-    synthetic("radius_limit_disabled", sparse, p, snapshot);
-    p.enableArcReconnect = false;
-    synthetic("reconnect_disabled", mixed, p, snapshot);
     synthetic("empty", {}, p, snapshot);
-    p.enableArcReconnect = true;
     synthetic("single", {arc(0, 0, 20, 0, pi / 2)}, p, snapshot);
 
     // Very large cell coverage must use the conservative linear fallback.
-    p.enableMaxSemiAxis = true;
     p.maxSemiAxis = 1.0;
     p.minSemiAxis = 0.1;
     synthetic("oversized_bounds_fallback", {
@@ -135,8 +129,7 @@ void checkRing(double innerX, double innerY, double innerOffset, bool expectRing
                    2, 0, 0, {false, false, "RING_TEST", {}});
     const bool correct = expectRing
         ? markers.size() == 1 && markers[0].type == EllipseMarkerType::ConcentricEllipse
-        : markers.size() == 2 && markers[0].type == EllipseMarkerType::ClockwiseSingleEllipse &&
-          markers[1].type == EllipseMarkerType::CounterClockwiseSingleEllipse;
+        : markers.empty();
     if (!correct) throw std::runtime_error("Wrong classification for inner semiaxes " +
         std::to_string(innerX) + ", " + std::to_string(innerY) +
         " and offset " + std::to_string(innerOffset));
@@ -163,30 +156,6 @@ void checkRenderedRing(double angle, int contrast)
     if (!(error < 0.5)) throw std::runtime_error("Rendered center error exceeded 0.5 px");
 }
 
-void checkOptionalDirectionFilter()
-{
-    // A known clockwise ellipse with a deliberately inconsistent upstream
-    // label distinguishes trusting classification from rechecking winding.
-    auto curve = arc(64, 64, 20, 0, 2 * std::acos(-1.0), true);
-    std::vector<double> x, y;
-    for (const auto& p : curve.points) { x.push_back(p.x); y.push_back(p.y); }
-    int limits[] = {0, static_cast<int>(x.size())};
-    const ArcDirection supplied[] = {ArcDirection::CounterClockwise};
-    const bool closed[] = {true};
-    FindCircleParameters parameters;
-    for (int trial = 0; trial < 2; ++trial) {
-        if (trial == 1) parameters.enablePolarDirectionFilter = true;
-        std::vector<Point2D> markers;
-        fitellipseImpl(x.data(), y.data(), limits, supplied, closed, markers, 1, 0, 0,
-                       {false, false, "WINDING_TEST", parameters});
-        if (trial == 0 && (markers.size() != 1 ||
-            markers.front().type != EllipseMarkerType::CounterClockwiseSingleEllipse))
-            throw std::runtime_error("Default fit did not use the supplied contour direction");
-        if (trial == 1 && !markers.empty())
-            throw std::runtime_error("Explicit winding check accepted an inconsistent contour");
-    }
-}
-
 void measurement(const QString& input, int repetitions, std::ostream& snapshot)
 {
     QVector<OfflineImagePair> pairs;
@@ -204,7 +173,7 @@ void measurement(const QString& input, int repetitions, std::ostream& snapshot)
         const auto start = Clock::now();
         const auto detected = workflow.detectAllPairs();
         const double detectMs = elapsed(start);
-        if (!detected.ok || !workflow.reconstructDisplacement().ok
+        if (!detected.ok || workflow.displacementResults().size() != 90
             || !workflow.calculatePcaAmplitude().ok)
             throw std::runtime_error("Measurement fixture failed");
         const auto left = workflow.leftPoints(), right = workflow.rightPoints();
@@ -254,7 +223,6 @@ int main(int argc, char** argv)
         checkRenderedRing(0, 80);
         checkRenderedRing(37, 40);
         checkRenderedRing(75, 25);
-        checkOptionalDirectionFilter();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

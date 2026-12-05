@@ -112,3 +112,28 @@ else()
         CUDA::cublas
     )
 endif()
+
+# Place the desktop runtime next to the executable so Explorer launches with
+# the same libraries as VS Code. CUDA and Galaxy use their installed runtimes.
+if(WIN32)
+    add_custom_command(TARGET vibration POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:Qt5::Core>"
+            "$<TARGET_FILE:Qt5::Gui>"
+            "$<TARGET_FILE:Qt5::Widgets>"
+            "$<TARGET_FILE:Qt5::Charts>"
+            "$<TARGET_FILE:Qt5::SerialPort>"
+            "${OpenCV_BIN_DIR}/opencv_world4100$<$<CONFIG:Debug>:d>.dll"
+            "${CMAKE_CURRENT_SOURCE_DIR}/modules/lens/vendor/SLABHIDDevice.dll"
+            "${CMAKE_CURRENT_SOURCE_DIR}/modules/lens/vendor/SLABHIDtoSMBus.dll"
+            "$<TARGET_FILE_DIR:vibration>"
+        COMMAND ${CMAKE_COMMAND} -E make_directory
+            "$<TARGET_FILE_DIR:vibration>/platforms" "$<TARGET_FILE_DIR:vibration>/imageformats"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:Qt5::QWindowsIntegrationPlugin>" "$<TARGET_FILE_DIR:vibration>/platforms"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:Qt5::QJpegPlugin>" "$<TARGET_FILE:Qt5::QTiffPlugin>"
+            "$<TARGET_FILE_DIR:vibration>/imageformats"
+        VERBATIM
+    )
+endif()

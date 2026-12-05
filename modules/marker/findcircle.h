@@ -65,11 +65,8 @@ int fitellipse(double* xpos, double* ypos, int* curve_limits,
  *   chain. Both thresholds should be non-negative; reversed values are
  *   automatically swapped inside devernayImpl().
  * - markers: output container. Results are appended; the function does not
- *   clear entries already present in the vector. Every appended point exposes
- *   one of ClockwiseSingleEllipse, CounterClockwiseSingleEllipse, or
- *   ConcentricEllipse through Point2D::type. Point2D::contourClosure records
- *   the final closed/open state of the supporting single contour or the
- *   concentric marker's inner and outer contours.
+ *   clear existing entries. Only paired inner/outer boundaries produce a
+ *   ConcentricEllipse marker; contourClosure records both closure states.
  *
  * The return value is the number of markers appended by this call, or -1 for
  * an empty input image. Runtime business thresholds and defaults are centralized in

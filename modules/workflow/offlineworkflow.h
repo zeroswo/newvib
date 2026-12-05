@@ -134,6 +134,7 @@ private:
         const MatchedFrame* temporalReferenceFrame,
         MatchedFrame* outputFrame);
     WorkflowResult runReconstructionFromMatchedFrames();
+    WorkflowResult finishDetection(const QString& detectionMessage);
     void clearDetectionResults();
     void rebuildFlattenedPointLists();
 
