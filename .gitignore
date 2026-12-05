@@ -17,6 +17,11 @@ marker_displacements*.csv
 # Local image test data
 /pictest/
 
+# Personal interview preparation
+/docs/local/
+*面试*
+*[Ii][Nn][Tt][Ee][Rr][Vv][Ii][Ee][Ww]*
+
 # OS / editor metadata
 .DS_Store
 Thumbs.db
